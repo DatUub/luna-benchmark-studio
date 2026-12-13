@@ -85,6 +85,10 @@ class Studio(tk.Tk):
         self.build_log = None
         self.build_job = ""
         self.find_build = ""
+        self.batch_cancel = None
+        self.gpu_choice = "All GPUs"
+        self.gpu_filter = None
+        self.queue_visible_btn = None
         self.fields = {}
         self.field_values = {}
         self.page = ""
@@ -455,6 +459,32 @@ class Studio(tk.Tk):
         if self.page == "Workspace":
             for name, widget in self.hardware_labels.items():
                 widget.configure(text=self.hardware.get(name, "Unavailable"))
+        elif self.page == "Builds" and self.activity and self.gpu_filter and self.gpu_filter.winfo_exists():
+            self.gpu_filter.configure(values=self.gpu_filter_options())
+
+    def detected_gpu_vendor(self):
+        graphics = (self.hardware or {}).get("Graphics", "")
+        vendors = core.detect_gpu_vendors(graphics)
+        return vendors[0] if vendors else ""
+
+    def gpu_filter_options(self):
+        vendor = self.detected_gpu_vendor()
+        if vendor:
+            return ["All GPUs", f"My GPU ({vendor})", f"My GPU ({vendor}) + ?", "AMD", "NVIDIA"]
+        return ["All GPUs", "AMD", "NVIDIA", "AMD + ?", "NVIDIA + ?"]
+
+    def parse_gpu_filter(self, selection):
+        text = (selection or "").strip()
+        if not text or text == "All GPUs":
+            return "", True
+        include_unknown = "+ ?" in text
+        if text.startswith("My GPU"):
+            return self.detected_gpu_vendor(), include_unknown
+        if text.startswith("AMD"):
+            return "AMD", include_unknown
+        if text.startswith("NVIDIA"):
+            return "NVIDIA", include_unknown
+        return "", True
 
     def workspace(self):
         hero = tk.Canvas(self.body, height=144, bg=FIELD, highlightthickness=1,
@@ -613,8 +643,17 @@ class Studio(tk.Tk):
         toolbar.pack(fill="x", pady=(0, 11))
         self.build_filter = tk.StringVar(value=self.find_build)
         self.find_build = ""
-        self.label(toolbar, "Find a build", 10, MUTED, True).pack(side="left", padx=(0, 9))
-        ttk.Entry(toolbar, textvariable=self.build_filter, width=22).pack(side="left")
+        self.label(toolbar, "Find a build", 10, MUTED, True).pack(side="left", padx=(0, 7))
+        ttk.Entry(toolbar, textvariable=self.build_filter, width=17).pack(side="left")
+        self.label(toolbar, "GPU", 10, MUTED, True).pack(side="left", padx=(11, 6))
+        options = self.gpu_filter_options()
+        if self.gpu_choice not in options:
+            self.gpu_choice = options[0]
+        self.gpu_var = tk.StringVar(value=self.gpu_choice)
+        self.gpu_filter = ttk.Combobox(toolbar, textvariable=self.gpu_var, values=options,
+                                       state="readonly", width=17)
+        self.gpu_filter.pack(side="left")
+        self.gpu_filter.bind("<<ComboboxSelected>>", lambda _: self.safely(self._on_gpu_filter_change))
         self.button(toolbar, "Check updates", lambda: self.scan_updates(force=True)).pack(side="right")
         self.button(toolbar, "Verify SHA", self.open_integrity_dialog).pack(side="right", padx=7)
         self.button(toolbar, "+ Add source", self.open_add_source_dialog, True).pack(side="right")
@@ -651,6 +690,9 @@ class Studio(tk.Tk):
         self.button(footer, "Open build folder", self.open_build_folder).pack(side="right", padx=7)
         self.button(footer, "activity.wtf/review ↗",
                     lambda: webbrowser.open(core.ACTIVITY_REVIEW_URL)).pack(side="right")
+        caption = "Stop batch" if self.batch_cancel else "Queue visible"
+        self.queue_visible_btn = self.button(footer, caption, self.queue_visible_builds)
+        self.queue_visible_btn.pack(side="right", padx=(0, 7))
         self.build_status = self.label(footer, "", 10, MUTED)
         self.build_status.pack(side="left", fill="x", expand=True)
         self.render_build_rows()
@@ -676,6 +718,26 @@ class Studio(tk.Tk):
             rows.append((row, info, cache_key, partial))
         return rows
 
+    def _on_gpu_filter_change(self):
+        self.gpu_choice = self.gpu_var.get()
+        self.render_build_rows()
+
+    def visible_build_records(self, records=None):
+        entries = self.build_records() if records is None else records
+        query = self.build_filter.get().casefold().strip()
+        vendor, include_unknown = self.parse_gpu_filter(
+            self.gpu_var.get() if hasattr(self, "gpu_var") else self.gpu_choice)
+        shown = []
+        for entry in entries:
+            row, info = entry[0], entry[1]
+            if query and query not in " ".join(row[:5]).casefold() and not (
+                    info and query in str(info.get("version", "")).casefold()):
+                continue
+            if not core.gpu_matches_filter(row[4], vendor, include_unknown):
+                continue
+            shown.append(entry)
+        return shown
+
     def render_build_rows(self):
         if self.page != "Builds" or not self.activity:
             return
@@ -683,10 +745,8 @@ class Studio(tk.Tk):
         start = canvas.yview()[0]
         for child in self.build_list.winfo_children():
             child.destroy()
-        query = self.build_filter.get().casefold().strip()
         records = self.build_records()
-        shown = [entry for entry in records if not query or query in " ".join(entry[0][:5]).casefold()
-                 or (entry[1] and query in str(entry[1].get("version", "")).casefold())]
+        shown = self.visible_build_records(records)
         queued = set(core.queue(self.kit))
         for index, (row, info, key, partial) in enumerate(shown):
             slug, name, source, ref, gpu, _ = row
@@ -826,6 +886,69 @@ class Studio(tk.Tk):
         self.status.set(label)
         self.render_build_rows()
         thread.start()
+
+    def queue_visible_builds(self):
+        if self.batch_cancel:
+            self.batch_cancel.set()
+            self.status.set("Stopping batch after current build")
+            return
+        self.available()
+        self.save()
+        core.validate_paths(self.project, game_required=False, check_game=False)
+        queued = set(core.queue(self.kit))
+        targets = [row for row, info, _, _ in self.visible_build_records()
+                   if not (info and row[0] in queued)][:core.MAX_BATCH_BUILDS]
+        if not targets:
+            raise ValueError("All visible builds are already installed and queued.")
+        if not messagebox.askyesno(
+                "Download & queue builds",
+                f"Download, compile, and queue {len(targets)} visible build(s)?\n"
+                "Any build that fails to compile will be skipped.",
+                parent=self):
+            return
+        self._start_batch_build(targets)
+
+    def _start_batch_build(self, targets):
+        assert targets
+        self.batch_cancel = threading.Event()
+        logs = self.kit / "studio-logs"
+        logs.mkdir(exist_ok=True)
+        project = dict(self.project)
+        cancel_event = self.batch_cancel
+        thread = threading.Thread(target=self._run_batch_build,
+                                  args=(project, targets, logs, cancel_event), daemon=True)
+        self.job = (thread, "Batch build", self.kit)
+        self.build_job = targets[0][0]
+        self.status.set(f"Batch build (0/{len(targets)})")
+        if self.queue_visible_btn and self.queue_visible_btn.winfo_exists():
+            self.queue_visible_btn.configure(text="Stop batch")
+        self.render_build_rows()
+        thread.start()
+
+    def _run_batch_build(self, project, targets, logs, cancel_event):
+        succeeded, failed = 0, []
+        total = len(targets)
+        for index, row in enumerate(targets[:core.MAX_BATCH_BUILDS], start=1):
+            if cancel_event.is_set():
+                break
+            self.build_job = row[0]
+            log_path = logs / f"{datetime.now():%Y-%m-%d_%H%M%S_%f}-{row[0]}.log"
+            self.build_log = log_path
+            try:
+                with log_path.open("wb", buffering=0) as log:
+                    core.install_activity_build(project, row, "", log)
+                succeeded += 1
+            except Exception as error:
+                failed.append(f"{row[1]}: {error}")
+        if failed and succeeded == 0 and not cancel_event.is_set():
+            self.messages.put((False, "\n".join(failed[:8])))
+            return
+        summary = f"Batch queued {succeeded}/{total} builds"
+        if failed:
+            summary += f" ({len(failed)} skipped)"
+        elif cancel_event.is_set():
+            summary += " (stopped)"
+        self.messages.put((True, summary))
 
     @staticmethod
     def log_excerpt(path):
@@ -1060,6 +1183,9 @@ class Studio(tk.Tk):
                     status = label + " failed"
             self.job = None
             self.build_job = ""
+            self.batch_cancel = None
+            if self.queue_visible_btn and self.queue_visible_btn.winfo_exists():
+                self.queue_visible_btn.configure(text="Queue visible")
             self.status.set(status)
             if kit == self.kit:
                 if self.page == "Builds" and self.activity:
@@ -1315,6 +1441,7 @@ class AddSourceDialog(tk.Toplevel):
         self.queue = queue.Queue()
         self.repos = []
         self.fetching = False
+        self.probing_gpu = False
         self.build_manual_card(focus_review)
         self.build_review_card(focus_review)
         self.refresh_review()
@@ -1345,22 +1472,36 @@ class AddSourceDialog(tk.Toplevel):
         label.pack(side="left", padx=(0, 8))
         ttk.Entry(row, textvariable=var).pack(fill="x")
 
-    def build_review_card(self, focus_review):
-        card = self.studio.card(self, "Under review · activity.wtf/review")
-        card.pack(fill="both", expand=True)
+    def _build_review_toolbar(self, card, focus_review):
         bar = tk.Frame(card, bg=PANEL)
         bar.pack(fill="x", pady=(0, 8))
         self.filter_var = tk.StringVar()
-        self.studio.label(bar, "Filter", 10, MUTED, True).pack(side="left", padx=(0, 8))
-        filter_entry = ttk.Entry(bar, textvariable=self.filter_var, width=26)
+        self.studio.label(bar, "Filter", 10, MUTED, True).pack(side="left", padx=(0, 6))
+        filter_entry = ttk.Entry(bar, textvariable=self.filter_var, width=16)
         filter_entry.pack(side="left")
+        self.studio.label(bar, "GPU", 10, MUTED, True).pack(side="left", padx=(10, 6))
+        options = self.studio.gpu_filter_options()
+        initial_gpu = self.studio.gpu_choice if self.studio.gpu_choice in options else options[0]
+        self.gpu_var = tk.StringVar(value=initial_gpu)
+        gpu_box = ttk.Combobox(bar, textvariable=self.gpu_var, values=options, state="readonly", width=16)
+        gpu_box.pack(side="left")
+        gpu_box.bind("<<ComboboxSelected>>", lambda _: self.render_review())
         self.studio.button(bar, "Open activity.wtf/review ↗",
                            lambda: webbrowser.open(core.ACTIVITY_REVIEW_URL)).pack(side="right")
-        self.studio.button(bar, "Refresh", self.refresh_review).pack(side="right", padx=7)
+        self.studio.button(bar, "Refresh", self.refresh_review).pack(side="right", padx=6)
+        self.detect_btn = self.studio.button(bar, "Detect GPUs", self.start_gpu_probe)
+        self.detect_btn.pack(side="right")
+        if focus_review:
+            filter_entry.focus_set()
+
+    def build_review_card(self, focus_review):
+        card = self.studio.card(self, "Under review · activity.wtf/review")
+        card.pack(fill="both", expand=True)
+        self._build_review_toolbar(card, focus_review)
         self.review_status = self.studio.label(card, "Loading repos from activity.wtf/review…", 9, MUTED)
         self.review_status.pack(anchor="w", pady=(0, 6))
         self.review_tree = self.studio.tree(
-            card, [("#", 48), ("Repository", 260), ("Opened", 145), ("Status", 115)],
+            card, [("#", 42), ("Repository", 230), ("GPU", 95), ("Opened", 125), ("Status", 95)],
             height=9, select="extended",
         )
         self.review_tree.bind("<Double-1>", lambda _: self.studio.safely(self.add_selected))
@@ -1368,10 +1509,9 @@ class AddSourceDialog(tk.Toplevel):
         actions = tk.Frame(card, bg=PANEL)
         actions.pack(fill="x", pady=(8, 0))
         self.studio.button(actions, "Add selected to builds", self.add_selected, True).pack(side="left")
-        self.studio.button(actions, "Open on GitHub ↗", self.open_selected_github).pack(side="left", padx=7)
+        self.studio.button(actions, "Add all visible", self.add_all_visible).pack(side="left", padx=7)
+        self.studio.button(actions, "Open on GitHub ↗", self.open_selected_github).pack(side="left")
         self.studio.button(actions, "Close", self.destroy).pack(side="right")
-        if focus_review:
-            filter_entry.focus_set()
 
     def add_manual(self):
         url = self.url_var.get().strip()
@@ -1384,10 +1524,10 @@ class AddSourceDialog(tk.Toplevel):
         )
         self._finish_add(slug)
 
-    def _finish_add(self, slug):
+    def _finish_add(self, slug, status_text=None):
         self.studio.save()
         self.studio.find_build = slug
-        self.studio.status.set(f"Source added · {slug}")
+        self.studio.status.set(status_text or f"Source added · {slug}")
         self.destroy()
         self.studio.show("Builds")
 
@@ -1399,24 +1539,39 @@ class AddSourceDialog(tk.Toplevel):
 
         def worker():
             try:
-                self.queue.put((True, core.fetch_activity_review()))
+                self.queue.put(("review", True, core.fetch_activity_review()))
             except Exception as error:
-                self.queue.put((False, str(error)))
+                self.queue.put(("review", False, str(error)))
 
         threading.Thread(target=worker, daemon=True).start()
         self.after(100, self.poll_review)
 
-    def poll_review(self):
-        if not self.winfo_exists():
+    def start_gpu_probe(self):
+        if self.probing_gpu or self.fetching:
             return
-        done = False
-        for _ in range(MAX_QUEUE_BATCH):
-            try:
-                ok, payload = self.queue.get_nowait()
-            except queue.Empty:
-                break
+        targets = [item for item in self.repos[:core.MAX_GPU_PROBE_REPOS] if item.get("gpu", "?") == "?"]
+        if not targets:
+            self.review_status.configure(text="All loaded review repos already have GPU labels.", fg=MUTED)
+            return
+        self.probing_gpu = True
+        self.detect_btn.configure(state="disabled")
+        self.review_status.configure(text=f"Probing READMEs for GPU support (0/{len(targets)})…", fg=BLUE)
+
+        def worker():
+            total = len(targets)
+            for idx, item in enumerate(targets, start=1):
+                detected = core.probe_github_readme_gpu(item["owner"], item["repo"])
+                self.queue.put(("gpu", idx, total, item["url"], detected))
+            self.queue.put(("gpu_done", total))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(100, self.poll_review)
+
+    def _handle_review_msg(self, msg):
+        kind = msg[0]
+        if kind == "review":
+            _, ok, payload = msg
             self.fetching = False
-            done = True
             if ok:
                 self.repos = payload.get("repos", [])
                 synced = (payload.get("synced_at") or "").replace("T", " ").replace("Z", " UTC")
@@ -1425,7 +1580,30 @@ class AddSourceDialog(tk.Toplevel):
                 self.render_review()
             else:
                 self.review_status.configure(text=payload, fg=DANGER)
-        if not done and self.fetching:
+        elif kind == "gpu":
+            _, idx, total, url, detected = msg
+            for item in self.repos[:core.MAX_REVIEW_REPOS]:
+                if item["url"] == url:
+                    item["gpu"] = detected
+                    break
+            self.review_status.configure(text=f"Probing READMEs for GPU support ({idx}/{total})…", fg=BLUE)
+            self.render_review()
+        elif kind == "gpu_done":
+            self.probing_gpu = False
+            self.detect_btn.configure(state="normal")
+            self.review_status.configure(text=f"GPU probe finished for {msg[1]} repos.", fg="#83dbc5")
+            self.render_review()
+
+    def poll_review(self):
+        if not self.winfo_exists():
+            return
+        for _ in range(MAX_QUEUE_BATCH):
+            try:
+                msg = self.queue.get_nowait()
+            except queue.Empty:
+                break
+            self._handle_review_msg(msg)
+        if self.fetching or self.probing_gpu:
             self.after(100, self.poll_review)
 
     def _catalog_urls(self):
@@ -1439,17 +1617,21 @@ class AddSourceDialog(tk.Toplevel):
         if existing:
             self.review_tree.delete(*existing)
         query = self.filter_var.get().casefold().strip()
+        vendor, include_unknown = self.studio.parse_gpu_filter(self.gpu_var.get())
         urls = self._catalog_urls()
         row_idx = 0
         for item in self.repos[:core.MAX_REVIEW_REPOS]:
-            if query and query not in item["name"].casefold():
+            gpu = item.get("gpu", "?")
+            if query and query not in item["name"].casefold() and query not in gpu.casefold():
+                continue
+            if not core.gpu_matches_filter(gpu, vendor, include_unknown):
                 continue
             status = "In catalog" if item["url"].casefold() in urls else "Available"
             pos = "" if item.get("position") is None else str(item["position"])
             opened = item.get("opened_at", "")[:16].replace("T", " ")
             tag = "odd" if row_idx % 2 else "even"
             self.review_tree.insert("", "end", iid=item["url"],
-                                    values=(pos, item["name"], opened, status), tags=(tag,))
+                                    values=(pos, item["name"], gpu, opened, status), tags=(tag,))
             row_idx += 1
 
     def add_selected(self):
@@ -1462,10 +1644,26 @@ class AddSourceDialog(tk.Toplevel):
             item = by_url.get(url)
             if item:
                 last_slug = core.add_catalog_source(
-                    self.studio.project, item["url"], display_name=item["repo"],
+                    self.studio.project, item["url"], display_name=item["repo"], gpu=item.get("gpu", "?"),
                 )
         if last_slug:
             self._finish_add(last_slug)
+
+    def add_all_visible(self):
+        visible_urls = self.review_tree.get_children()
+        if not visible_urls:
+            raise ValueError("No visible repositories match the current filter.")
+        by_url = {item["url"]: item for item in self.repos}
+        added = 0
+        for url in visible_urls[:core.MAX_REVIEW_REPOS]:
+            item = by_url.get(url)
+            if item:
+                core.add_catalog_source(
+                    self.studio.project, item["url"], display_name=item["repo"], gpu=item.get("gpu", "?"),
+                )
+                added += 1
+        self.studio.gpu_choice = self.gpu_var.get()
+        self._finish_add("", status_text=f"Added {added} review source(s)")
 
     def open_selected_github(self):
         selection = self.review_tree.selection()

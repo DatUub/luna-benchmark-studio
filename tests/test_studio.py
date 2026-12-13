@@ -59,12 +59,19 @@ class StudioTests(unittest.TestCase):
             ],
         }
         raw = json.dumps(sample).encode("utf-8")
-        with mock.patch("urllib.request.urlopen", return_value=FakeResponse(raw)):
+        builds_raw = json.dumps({"builds": [{"repoUrl": "https://github.com/good-owner/good.repo_1", "vendors": ["amd"]}]}).encode("utf-8")
+
+        def fake_open(req, timeout=10):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            return FakeResponse(builds_raw if "api/builds" in url else raw)
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_open):
             result = core.fetch_activity_review()
         self.assertEqual(result["synced_at"], "2026-12-13T01:44:15Z")
         self.assertEqual(len(result["repos"]), 1)
         self.assertEqual(result["repos"][0]["name"], "good-owner/good.repo_1")
         self.assertEqual(result["repos"][0]["url"], "https://github.com/good-owner/good.repo_1")
+        self.assertEqual(result["repos"][0]["gpu"], "AMD")
 
     def test_fetch_activity_review_rejects_oversized_payload(self):
         oversized = b"x" * (core.MAX_REVIEW_BYTES + 10)
@@ -198,6 +205,48 @@ class StudioTests(unittest.TestCase):
                 with mock.patch("subprocess.run", return_value=err_proc):
                     self.assertEqual(core.scan_malware_defender(sample)["status"], "error")
 
+    def test_gpu_detection_inference_and_filtering(self):
+        self.assertEqual(core.detect_gpu_vendors("AMD Radeon RX 7900 XTX"), ["AMD"])
+        self.assertEqual(core.detect_gpu_vendors("NVIDIA GeForce RTX 4070"), ["NVIDIA"])
+        self.assertEqual(core.detect_gpu_vendors("Intel Arc A770, AMD Radeon"), ["AMD", "Intel"])
+        self.assertEqual(core.detect_gpu_vendors(""), [])
+
+        self.assertEqual(core.infer_gpu_support("iceboerg00/larp-amd"), "AMD")
+        self.assertEqual(core.infer_gpu_support("Supports NVIDIA RTX 4070 and AMD Radeon FSR"), "NVIDIA, AMD")
+        self.assertEqual(core.infer_gpu_support("NVIDIA-only port with DLSS"), "NVIDIA")
+        self.assertEqual(core.infer_gpu_support("AMD-only port for Radeon"), "AMD")
+        self.assertEqual(core.infer_gpu_support("generic gta6 port"), "?")
+
+        self.assertTrue(core.gpu_matches_filter("NVIDIA, AMD", "AMD"))
+        self.assertFalse(core.gpu_matches_filter("NVIDIA", "AMD"))
+        self.assertFalse(core.gpu_matches_filter("?", "AMD", include_unknown=False))
+        self.assertTrue(core.gpu_matches_filter("?", "AMD", include_unknown=True))
+        self.assertTrue(core.gpu_matches_filter("NVIDIA", "All"))
+
+    def test_probe_readme_and_catalog_gpu_updates(self):
+        with self.assertRaises(ValueError):
+            core.probe_github_readme_gpu("../bad", "repo")
+        readme_bytes = b"# My Port\nTested on AMD Radeon RX 6800 XT."
+        with mock.patch("urllib.request.urlopen", return_value=FakeResponse(readme_bytes)):
+            self.assertEqual(core.probe_github_readme_gpu("user", "port"), "AMD")
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("offline")):
+            self.assertEqual(core.probe_github_readme_gpu("user", "larp-amd"), "AMD")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_root = Path(tmp)
+            project = import_bundled_kit(temp_root)
+            slug = core.add_catalog_source(
+                project, "https://github.com/test-org/amd-port", display_name="AMD Port", gpu="?",
+            )
+            self.assertTrue(core.update_catalog_gpu(Path(project["root"]), slug, "AMD"))
+            rows = {r[0]: r for r in core.catalog(Path(project["root"]))}
+            self.assertEqual(rows[slug][4], "AMD")
+            work = temp_root / "work"
+            src = work / f"{slug}-src"
+            src.mkdir(parents=True)
+            (src / "README.md").write_text("Runs on AMD Radeon and NVIDIA RTX", encoding="utf-8")
+            self.assertEqual(core.detect_local_source_gpu(work, slug), "NVIDIA, AMD")
+
     def test_p10_static_compliance_on_new_functions(self):
         core_targets = {
             "is_activity_review_url", "fetch_activity_review", "normalize_sha256",
@@ -207,6 +256,9 @@ class StudioTests(unittest.TestCase):
             "_check_presentmon_shas", "_check_runtime_shas", "_check_git_commit_sha",
             "_check_build_runtime_dlls", "_check_build_shas", "verify_project_shas",
             "find_defender", "_classify_defender_result", "scan_malware_defender",
+            "detect_gpu_vendors", "infer_gpu_support", "gpu_matches_filter",
+            "fetch_activity_builds_vendors", "probe_github_readme_gpu", "_parse_review_repo",
+            "update_catalog_gpu", "detect_local_source_gpu",
         }
         core_tree = ast.parse(core.read_text(ROOT / "bench_core.py"))
         checked = set()
@@ -221,23 +273,31 @@ class StudioTests(unittest.TestCase):
                         self.assertNotEqual(sub.func.id, node.name, f"Recursion in bench_core.{node.name}")
         self.assertEqual(checked, core_targets)
 
+        studio_targets = {
+            "confirm_run_integrity", "detected_gpu_vendor", "gpu_filter_options",
+            "parse_gpu_filter", "visible_build_records", "queue_visible_builds",
+            "_start_batch_build", "_run_batch_build",
+        }
         desk_tree = ast.parse(core.read_text(ROOT / "benchdesk.py"))
-        desk_checked = []
+        desk_checked = set()
         for node in ast.walk(desk_tree):
             if isinstance(node, ast.ClassDef) and node.name in ("AddSourceDialog", "IntegrityDialog"):
                 for item in node.body:
                     if isinstance(item, ast.FunctionDef):
-                        desk_checked.append(f"{node.name}.{item.name}")
+                        desk_checked.add(f"{node.name}.{item.name}")
                         lines = (item.end_lineno or item.lineno) - item.lineno + 1
                         self.assertLessEqual(lines, 60, f"{node.name}.{item.name} has {lines} lines (>60)")
                         for sub in ast.walk(item):
                             self.assertNotIsInstance(sub, ast.While, f"Unbounded while loop in {node.name}.{item.name}")
-            elif isinstance(node, ast.FunctionDef) and node.name == "confirm_run_integrity":
-                desk_checked.append("Studio.confirm_run_integrity")
+            elif isinstance(node, ast.FunctionDef) and node.name in studio_targets:
+                desk_checked.add(f"Studio.{node.name}")
                 lines = (node.end_lineno or node.lineno) - node.lineno + 1
-                self.assertLessEqual(lines, 60)
-        self.assertIn("Studio.confirm_run_integrity", desk_checked)
-        self.assertGreaterEqual(len(desk_checked), 18)
+                self.assertLessEqual(lines, 60, f"Studio.{node.name} has {lines} lines (>60)")
+                for sub in ast.walk(node):
+                    self.assertNotIsInstance(sub, ast.While, f"Unbounded while loop in Studio.{node.name}")
+        for name in studio_targets:
+            self.assertIn(f"Studio.{name}", desk_checked)
+        self.assertGreaterEqual(len(desk_checked), 28)
 
 
 if __name__ == "__main__":
