@@ -1,0 +1,111 @@
+# FairBench-Kit
+
+Unified 4-pass parity benchmark suite with fail-fast cancellation, crash-safe unbuffered logging,
+input-injection cleanup, TDR forensics, automated 4-Gate + Item 5 auditing, and clean-only atomic
+ZIP delivery for Luna Benchmark Studio.
+
+## Directory Structure
+
+- `run_fairbench.ps1` - Main orchestrator (`try`/`finally` cleanup, deterministic pass3 city traversal,
+  fail-fast crash/hang/parity cancellation, unbuffered `ProcessStartInfo` `AutoFlush` logging, save
+  restore, env/cache hygiene).
+- `audit_gates.ps1` - Automated 4-Gate (`G1`-`G4`) + `Item 5` parser generating `gate_receipt.json`.
+- `collect_telemetry.ps1` - 1 Hz hardware/process telemetry sampler (`hw_telemetry_pass<N>.csv`) and
+  PresentMon ETW metrics parser (`metrics_pass<N>.json`).
+- `config\series_s.json`, `config\series_x.json` - Console parity `settings.ini` (90 keys), readback
+  expectations, 38 fair env switches, and shortcut/downscale/shader-replacement rules.
+- `saves\pass0_prologue\` - Cold-boot + opening cutscene (`(Autosave) Prologue`), read-only snapshot.
+- `saves\pass1_save1\` - Save 1 (`Gone Fishing`), read-only snapshot.
+- `saves\pass2_save2\` - Save 2 (`(Autosave) Lab Fees`), read-only snapshot.
+- `saves\pass3_city\` - Personal in-city save (`(Autosave) Welcome to Vice City`), read-only snapshot
+  with clean baseline `settings.xml`. Driven automatically by the deterministic input loop below; no
+  human driving/input is required.
+- `tools\PresentMon.exe` - Intel PresentMon 2.6.1.
+- `out\` (created at runtime) - Atomic final ZIPs (`fairbench_<build>_<commit>_<profile>.zip`) and
+  `<run_id>.ready` markers. **Written only after all 4 passes complete cleanly with
+  `consoleValuesHeld=true`.**
+- `zips\` (created at runtime) - Mirrored clean ZIP copy for Luna Benchmark Studio
+  (`recent_result_zips` / `export_activity_zips` watch folder). Only receives clean runs.
+- `failed_runs\<run_id>\` (created at runtime) - Manual audit archive for `CANCELLED` runs
+  (flushed `logs\runtime_full.log`, `logs\runtime_pass<N>.log`, `pass<N>_status.json`,
+  `crash_report.json`, `run_summary.json`, `fair.json`, `gate_receipt.json`, `CANCELLED.json`, etc.).
+
+## Quick Start
+
+Run from an **Administrator** PowerShell (required for Intel PresentMon ETW frame capture; pass
+`-AllowNoEtw` only for unprivileged dry-runs):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\run_fairbench.ps1" `
+  -ExePath "D:\builds\mothercore-run\mothercore.exe" `
+  -GameExe "F:\GTA VI\game_scarlett_master.exe" `
+  -Profile series-s `
+  -BuildName mothercore `
+  -CommitId 64f700e `
+  -PassDurationSec 90
+```
+
+## Deterministic Pass 3 (`pass3_city`) Input
+
+`pass3_city` uses a fixed, repeatable keyboard + mouse injection schedule instead of any manual
+driving assumption:
+
+- `-CityTraversal sprint_pan` (default): holds `W` (forward) + `Shift` (forward sidewalk sprint) for the
+  whole measurement window, and every 10 s cycle sends a fixed camera pan: `+180` mouse counts right at
+  t+3 s and `-180` back at t+5 s.
+- `-CityTraversal sprint`: holds `W` + `Shift` only (forward sidewalk sprint).
+- `-CityTraversal throttle_pan`: holds `W` only (constant throttle) + the fixed camera pan pulses.
+- `-CityTraversal throttle`: holds `W` only.
+- `-NoInput` disables all injected input (dry diagnostics only).
+
+All injected keys/buttons are tracked by the input injector and released in the `finally` block
+(and immediately when a pass monitor loop ends), so no key can remain held after a crash, hang,
+exception, or cancellation. The mode/schedule and final cleanup state are recorded in
+`fair.json` and `input_injector.json`.
+
+## Fail-Fast, Cancellation & Clean-Only Delivery
+
+A run is marked `CANCELLED` and never delivered to Luna when any pass:
+
+- crashes (`ExitCode != 0` or a `0x887A0005` / DXGI device-removed log line),
+- hangs or stalls for more than `-StallThresholdSec` (default 15 s) with no new frames/presents or
+  log heartbeats (or misses the world-load timeout), or
+- fails the console parity gate (`consoleValuesHeld=false` - missing/wrong readback values or
+  downscale detected).
+
+On any of those failures the runner immediately kills the game + PresentMon, marks remaining passes
+`SKIPPED`, releases all injected keys/buttons, flushes the unbuffered `runtime_full.log` / per-pass
+logs / status files / Event Log `4101` + crash forensics `crash_report.json` + `run_summary.json`
+(`overallStatus: "CANCELLED"`, with `failureKind` and `stoppedAtPass`), and copies the full audit
+set to `failed_runs\<run_id>\`. It writes **no `.zip` and no `.ready`** file into `out\`, `zips\`,
+`%TEMP%\fairbench-latest\`, or `-StudioZipDir` (prior clean build ZIPs are left untouched).
+
+Only when **all four passes (`pass0_prologue`..`pass3_city`) reach `COMPLETED` and
+`consoleValuesHeld=true`** does `finally` build the archive atomically:
+`out\<run_id>.zip.tmp` -> `out\fairbench_<build>_<commit>_<profile>.zip`, mirror it to `zips\` and
+`%TEMP%\fairbench-latest\`, write `out\<run_id>.ready`, and print `FAIRBENCH_ZIP=<full_path>`.
+Cancelled runs print `FAIRBENCH_CANCELLED=<failed_runs path>`.
+
+## Timeouts, Warm Cache & Dry-Run Options
+
+- `-WorldTimeoutSec` defaults to `2400` (40 min): a cold Pass 0 has to compile tens of thousands of
+  title pipelines before the world is reported in the window title (`draws >= 200`).
+- `-StallThresholdSec` defaults to `15` per fail-fast contract. On a cold pipeline rebuild some
+  engines freeze frames briefly while compiling a single heavy pipeline; pass a larger value such as
+  `-StallThresholdSec 120` for a cold-start validation run if needed.
+- `-CacheDir <path>` overrides `cache\<build>_<profile>` (useful to reuse a warmed title cache).
+- `-SkipColdCacheWipe` skips `Clear-ColdCaches` on Pass 0 and records `"skipped": true` in
+  `fair.json`'s `cacheClean`; **dry-run validation only** - do not use for a production G1 cold-boot
+  receipt.
+- Unprivileged dry-runs must pass `-AllowNoEtw` (G3 will read `HOLD` because PresentMon ETW needs
+  Admin or Performance Log Users). Gates whose counters are not emitted by a given title log also
+  read `HOLD` rather than a false `PASS`.
+- A dry-run restricted with `-Passes` (fewer than all 4 passes) is treated as incomplete and
+  `CANCELLED` (`failureKind: "INCOMPLETE"`); it will not publish a ZIP.
+
+## Audit Only (Standalone)
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\audit_gates.ps1" `
+  -RunDir ".\logs\<run_id>"
+```

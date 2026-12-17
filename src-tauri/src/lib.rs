@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 
+mod safeguard;
+
 #[derive(Default)]
 struct AppState {
     job_pid: Arc<Mutex<Option<u32>>>,
@@ -16,6 +18,7 @@ struct AppState {
     queue_running: Arc<Mutex<bool>>,
     abort_flag: Arc<Mutex<bool>>,
     started_at: Arc<Mutex<Option<Instant>>>,
+    build_active: Arc<Mutex<bool>>,
 }
 
 #[derive(Clone)]
@@ -33,12 +36,17 @@ struct PreparedRun {
     item_id: Option<String>,
     name: String,
     kit_label: String,
+    disk_guard_gb: f64,
+    guard_roots: Vec<PathBuf>,
+    guard_stop_root: PathBuf,
 }
 
 struct FinishedRun {
     exit_code: i32,
     zip_marker: Option<String>,
     cancel_marker: Option<String>,
+    guard_reason: Option<String>,
+    elevated_handoff: Option<String>,
 }
 
 fn app_data_dir() -> PathBuf {
@@ -358,7 +366,6 @@ fn read_state() -> Value {
             "imports": [],
             "zip_output": "",
             "test_kit": "standard",
-            "profile": "series-s",
             "run_queue": [],
             "local_builds": [],
             "build_registry": {}
@@ -395,39 +402,382 @@ fn project_root(project: &Value) -> PathBuf {
     PathBuf::from(project.get("root").and_then(|v| v.as_str()).unwrap_or(""))
 }
 
-fn find_fairbench_root(project: &Value) -> Option<PathBuf> {
+const RUN_GROWTH_LIMIT_GB: f64 = 20.0;
+const RUN_MIN_FREE_GB: f64 = 5.0;
+const RUN_GUARD_INTERVAL: Duration = Duration::from_secs(15);
+const RUN_GUARD_MAX_HOURS: u64 = 72;
+const UNSAFE_BUILD_URL: &str = "https://github.com/imtaneax/victory-rtx3050-4gb";
+const UNSAFE_BUILD_ID: &str = "victory-rtx3050-4gb";
+const UNSAFE_BUILD_REASON: &str = "VIctory-RTX3050-4gb is blocked: its shader precompile never finishes. A test run wrote about 1.6 TB of shader cache in 23 minutes and filled the disk. It stays blocked until its author fixes the precompile.";
+const REMOVED_CATALOG_BUILDS: &[(&str, &str)] = &[
+    ("larpcity", "https://github.com/gamingwithhomie/larp"),
+    ("foxhound", "https://github.com/readmet3xt-lab/foxhound"),
+    ("hyphen", "https://github.com/fxceless/victory-fork"),
+    ("victory-xmem", "https://github.com/lobomfz/VIctory-xmem"),
+    ("revictory", "https://github.com/ReTerryDavis/ReVIctory"),
+    ("victory-bogdy", "https://github.com/ByBogdy/victory-bogdy"),
+];
+
+fn catalog_source_key(source: &str) -> String {
+    let mut key = source.trim().trim_end_matches('/').to_string();
+    if key.to_ascii_lowercase().ends_with(".git") {
+        key.truncate(key.len() - 4);
+    }
+    key.to_ascii_lowercase()
+}
+
+fn unsafe_build_reason(slug: &str, name: &str, source: &str) -> Option<String> {
+    if !source.trim().is_empty() && catalog_source_key(source) == UNSAFE_BUILD_URL {
+        return Some(UNSAFE_BUILD_REASON.to_string());
+    }
+    let slug_key = slug.trim().to_ascii_lowercase();
+    let name_key = name.trim().to_ascii_lowercase();
+    if slug_key == UNSAFE_BUILD_ID || name_key.contains("victory-rtx3050-4gb") {
+        return Some(UNSAFE_BUILD_REASON.to_string());
+    }
+    None
+}
+
+fn is_removed_catalog_build(slug: &str, source: &str) -> bool {
+    let slug_key = slug.trim().to_ascii_lowercase();
+    let source_key = catalog_source_key(source);
+    REMOVED_CATALOG_BUILDS.iter().any(|(removed_slug, removed_source)| {
+        slug_key == *removed_slug || (!source_key.is_empty() && source_key == catalog_source_key(removed_source))
+    })
+}
+
+fn catalog_source_for_root(root: &Path, slug: &str) -> String {
+    let path = root.join("builds").join("catalog.txt");
+    let Ok(text) = fs::read_to_string(&path) else { return String::new(); };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') { continue; }
+        let fields: Vec<&str> = trimmed.split('|').collect();
+        if fields.len() >= 3 && fields[0].trim().eq_ignore_ascii_case(slug) {
+            return fields[2].trim().to_string();
+        }
+    }
+    String::new()
+}
+
+fn build_source_for(project: &Value, item: &Value, slug: &str) -> String {
+    if let Some(source) = item.get("source").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        return source.to_string();
+    }
+    if let Some(record) = project.get("build_registry").and_then(|v| v.get(slug)) {
+        if let Some(source) = record.get("source").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+            return source.to_string();
+        }
+    }
+    let work = PathBuf::from(project.get("build_dir").and_then(|v| v.as_str()).unwrap_or(""));
+    if !work.as_os_str().is_empty() {
+        let info_path = work.join("build-info").join(format!("{}.json", slug));
+        if let Ok(text) = fs::read_to_string(&info_path) {
+            if let Ok(info) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
+                if let Some(source) = info.get("source").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                    return source.to_string();
+                }
+            }
+        }
+    }
+    catalog_source_for_root(&project_root(project), slug)
+}
+
+fn find_bundled_assets_root(project: &Value) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(env_kit) = std::env::var("LUNA_FAIRBENCH_KIT") {
-        if !env_kit.trim().is_empty() {
-            candidates.push(PathBuf::from(env_kit));
+    if let Ok(value) = std::env::var("BENCH_STUDIO_ASSETS") {
+        if !value.trim().is_empty() {
+            let path = PathBuf::from(value);
+            candidates.push(path.clone());
+            candidates.push(path.join("assets"));
         }
     }
-    if let Some(fb) = project.get("fairbench_root").and_then(|v| v.as_str()) {
-        if !fb.trim().is_empty() {
-            candidates.push(PathBuf::from(fb));
+    if let Ok(value) = std::env::var("BENCH_STUDIO_ROOT") {
+        if !value.trim().is_empty() { candidates.push(PathBuf::from(value).join("assets")); }
+    }
+    if let Some(value) = project.get("assets_root").and_then(|v| v.as_str()) {
+        if !value.trim().is_empty() { candidates.push(PathBuf::from(value)); }
+    }
+    if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
+        if let Some(repo) = Path::new(&manifest_dir).parent() {
+            candidates.push(repo.join("assets"));
         }
     }
-    let root = project_root(project);
-    if !root.as_os_str().is_empty() {
-        candidates.push(root.clone());
+    if let Some(repo) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
+        candidates.push(repo.join("assets"));
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())).unwrap_or_else(|| cwd.clone());
-    for base in [cwd.clone(), exe_dir.clone()] {
+    for base in [cwd, exe_dir] {
         let mut cursor = Some(base.as_path());
         for _ in 0..6 {
             if let Some(dir) = cursor {
-                candidates.push(dir.join("fairbench-kit"));
-                candidates.push(dir.join("luna-benchmark-studio").join("assets").join("fairbench-kit"));
+                candidates.push(dir.join("assets"));
+                candidates.push(dir.join("bench-studio-rs").join("assets"));
                 cursor = dir.parent();
             }
         }
     }
-    if let Ok(d) = std::env::var("USERPROFILE") {
-        candidates.push(PathBuf::from(d).join("luna-benchmark-studio").join("assets").join("fairbench-kit"));
+    candidates.into_iter().find(|assets| {
+        assets.join("fairbench-kit").join("run_fairbench.ps1").is_file()
+            || assets.join("activity-bench-kit.zip").is_file()
+    })
+}
+
+fn copy_if_changed(src: &Path, dst: &Path) -> Result<bool, String> {
+    if !src.is_file() { return Ok(false); }
+    if let (Ok(src_path), Ok(dst_path)) = (fs::canonicalize(src), fs::canonicalize(dst)) {
+        if src_path == dst_path { return Ok(false); }
     }
-    candidates.push(PathBuf::from(r"D:\Game DEV\luna-benchmark-studio\assets\fairbench-kit"));
+    if let (Ok(a), Ok(b)) = (fs::read(src), fs::read(dst)) {
+        if a == b { return Ok(false); }
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|err| format!("Could not create {}: {}", parent.display(), err))?;
+    }
+    let file_name = dst.file_name().and_then(|s| s.to_str()).unwrap_or("asset");
+    let tmp = dst.with_file_name(format!("{}.luna-sync.tmp", file_name));
+    fs::copy(src, &tmp).map_err(|err| format!("Could not copy {} to {}: {}", src.display(), tmp.display(), err))?;
+    if dst.exists() {
+        if let Err(err) = fs::remove_file(dst) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("Could not replace {}: {}", dst.display(), err));
+        }
+    }
+    fs::rename(&tmp, dst).map_err(|err| format!("Could not finalize {}: {}", dst.display(), err))?;
+    Ok(true)
+}
+
+fn update_activity_catalog(root: &Path) -> Result<bool, String> {
+    let path = root.join("builds").join("catalog.txt");
+    if !path.is_file() { return Ok(false); }
+    let original = fs::read_to_string(&path).map_err(|err| format!("Could not read {}: {}", path.display(), err))?;
+    let mut updated = String::new();
+    for segment in original.split_inclusive('\n') {
+        let line = segment.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim();
+        let mut drop_line = false;
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            let fields: Vec<&str> = trimmed.split('|').collect();
+            if fields.len() >= 3 && (is_removed_catalog_build(fields[0], fields[2])
+                || unsafe_build_reason(fields[0], fields[1], fields[2]).is_some())
+            {
+                drop_line = true;
+            }
+        }
+        if !drop_line { updated.push_str(segment); }
+    }
+    if updated != original {
+        fs::write(&path, updated).map_err(|err| format!("Could not update {}: {}", path.display(), err))?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+fn project_disk_guard_gb(project: &Value) -> f64 {
+    project.get("disk_guard_gb")
+        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok())))
+        .unwrap_or(RUN_GROWTH_LIMIT_GB)
+        .clamp(1.0, 1000.0)
+}
+
+fn tree_bytes(path: &Path) -> u64 {
+    if !path.exists() { return 0; }
+    walkdir::WalkDir::new(path).into_iter()
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.metadata().ok())
+        .filter(|meta| meta.is_file())
+        .map(|meta| meta.len())
+        .sum()
+}
+
+fn normalize_guard_roots(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = paths.into_iter()
+        .filter(|p| !p.as_os_str().is_empty() && p.exists())
+        .map(|p| fs::canonicalize(&p).unwrap_or(p))
+        .collect();
+    roots.sort_by_key(|p| p.components().count());
+    let mut kept: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        if kept.iter().any(|parent| root.starts_with(parent)) { continue; }
+        kept.push(root);
+    }
+    kept
+}
+
+#[cfg(windows)]
+fn free_disk_bytes(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lpDirectoryName: *const u16,
+            lpFreeBytesAvailableToCaller: *mut u64,
+            lpTotalNumberOfBytes: *mut u64,
+            lpTotalNumberOfFreeBytes: *mut u64,
+        ) -> i32;
+    }
+    let target = if path.exists() {
+        path.to_path_buf()
+    } else {
+        path.ancestors().find(|p| !p.as_os_str().is_empty() && p.exists()).map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
+    let wide: Vec<u16> = target.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut free = 0u64;
+    let mut total = 0u64;
+    let mut total_free = 0u64;
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, &mut total_free) };
+    if ok != 0 { Some(free) } else { None }
+}
+
+#[cfg(not(windows))]
+fn free_disk_bytes(_path: &Path) -> Option<u64> { None }
+
+fn check_disk_guard(roots: &[PathBuf], baseline: u64, growth_limit_gb: f64, min_free_gb: f64) -> Option<String> {
+    for root in roots {
+        if let Some(free) = free_disk_bytes(root) {
+            let free_gb = free as f64 / (1024.0 * 1024.0 * 1024.0);
+            if free_gb < min_free_gb {
+                return Some(format!(
+                    "Run stopped: the drive of {} is down to {:.1} GB free (the guard stops runs below {:.0} GB).",
+                    root.display(), free_gb, min_free_gb
+                ));
+            }
+        }
+    }
+    let current: u64 = roots.iter().map(|root| tree_bytes(root)).sum();
+    let grown_gb = current.saturating_sub(baseline) as f64 / (1024.0 * 1024.0 * 1024.0);
+    if grown_gb > growth_limit_gb {
+        return Some(format!(
+            "Run stopped: it wrote {:.0} GB to the kit and build folders (limit {:.0} GB). A build's shader cache is likely growing without end.",
+            grown_gb, growth_limit_gb
+        ));
+    }
+    None
+}
+
+async fn stop_guard_processes(stop_root: &Path, roots: &[PathBuf]) {
+    if !stop_root.as_os_str().is_empty() {
+        let _ = fs::write(stop_root.join("STOP"), "Run stopped by Luna Bench disk guard\n");
+    }
+    let roots_literal = roots.iter()
+        .map(|root| format!("'{}'", root.to_string_lossy().replace('\'', "''")))
+        .collect::<Vec<_>>().join(",");
+    let script = format!(
+        "$roots=@({}); Get-CimInstance Win32_Process | Where-Object {{ $p=$_.ExecutablePath; $p -and ($roots | Where-Object {{ $p.StartsWith($_,[StringComparison]::OrdinalIgnoreCase) }}) }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}",
+        roots_literal
+    );
+    let _ = tokio::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .output().await;
+}
+
+fn find_fairbench_root(project: &Value) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for var in ["BENCH_FAIRBENCH_KIT", "LUNA_FAIRBENCH_KIT"] {
+        if let Ok(env_kit) = std::env::var(var) {
+            if !env_kit.trim().is_empty() { candidates.push(PathBuf::from(env_kit)); }
+        }
+    }
+    if let Some(assets) = find_bundled_assets_root(project) {
+        candidates.push(assets.join("fairbench-kit"));
+    }
+    if let Some(fb) = project.get("fairbench_root").and_then(|v| v.as_str()) {
+        if !fb.trim().is_empty() { candidates.push(PathBuf::from(fb)); }
+    }
+    let root = project_root(project);
+    if !root.as_os_str().is_empty() { candidates.push(root.clone()); }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())).unwrap_or_else(|| cwd.clone());
+    for base in [cwd, exe_dir] {
+        let mut cursor = Some(base.as_path());
+        for _ in 0..6 {
+            if let Some(dir) = cursor {
+                candidates.push(dir.join("fairbench-kit"));
+                candidates.push(dir.join("assets").join("fairbench-kit"));
+                candidates.push(dir.join("bench-studio-rs").join("assets").join("fairbench-kit"));
+                cursor = dir.parent();
+            }
+        }
+    }
     candidates.into_iter().find(|p| p.join("run_fairbench.ps1").is_file())
+}
+
+fn resolve_build_folder(project: &Value, slug: &str, exe_path: &str, folder_override: &str) -> String {
+    if !exe_path.is_empty() {
+        let exe = Path::new(exe_path);
+        if exe.is_file() {
+            if let Some(parent) = exe.parent() {
+                if parent.is_dir() {
+                    return display_path(parent);
+                }
+            }
+        }
+    }
+    if !folder_override.is_empty() {
+        let folder = Path::new(folder_override);
+        if folder.is_dir() {
+            return display_path(folder);
+        }
+    }
+    if slug.is_empty() || slug.contains(['/', '\\']) || slug == ".." {
+        return String::new();
+    }
+    let mut kit_roots: Vec<PathBuf> = Vec::new();
+    if let Some(root) = project.get("root").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        kit_roots.push(PathBuf::from(root));
+    }
+    if let Some(fb) = find_fairbench_root(project) {
+        kit_roots.push(fb);
+    }
+    for root in kit_roots {
+        let candidate = root.join("builds").join(slug);
+        if candidate.is_dir() {
+            return display_path(&candidate);
+        }
+    }
+    String::new()
+}
+
+fn active_zips_dir(project: &Value) -> Option<PathBuf> {
+    let kit = normalize_kit(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard"));
+    let root = if kit == "fairbench" {
+        find_fairbench_root(project)?
+    } else {
+        let root = project_root(project);
+        if root.as_os_str().is_empty() { return None; }
+        root
+    };
+    Some(root.join("zips"))
+}
+
+fn grant_kit_read_acl(root: &Path) {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let user = user.trim();
+    if user.is_empty() { return; }
+    let grant = format!("{}:(OI)(CI)R", user);
+    for dir in ["results", "zips", "gamelogs"] {
+        let path = root.join(dir);
+        if !path.is_dir() { continue; }
+        let _ = Command::new("icacls")
+            .arg(&path)
+            .args(["/grant", &grant, "/T", "/Q"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+fn studio_extra_env(existing: &str) -> String {
+    let mut parts: Vec<String> = existing.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    let has = parts.iter().any(|part| part.split_once('=').map(|(name, _)| name.trim().eq_ignore_ascii_case("DARNER_NV_HEAP_OFFER")).unwrap_or(false));
+    if !has {
+        parts.push("DARNER_NV_HEAP_OFFER=0".to_string());
+    }
+    parts.join(";")
 }
 
 fn project_builds(project: &Value) -> Vec<Value> {
@@ -438,30 +788,30 @@ fn project_builds(project: &Value) -> Vec<Value> {
     let mut add_card = |seen: &mut HashSet<String>, slug: &str, name: &str, revision: &str, exe_path: &str, status: &str, status_class: &str,
                         queued: bool, queue_id: &str, folder_override: &str| {
         if slug.is_empty() || !seen.insert(slug.to_string()) { return; }
-        let folder = if !folder_override.is_empty() {
-            folder_override.to_string()
-        } else if !exe_path.is_empty() {
-            Path::new(exe_path).parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
-        } else if !work.as_os_str().is_empty() {
-            work.join(format!("{}-run", slug)).to_string_lossy().to_string()
-        } else {
-            String::new()
-        };
+        let folder = resolve_build_folder(project, slug, exe_path, folder_override);
+        let folder_available = !folder.is_empty();
         let has_exe = !exe_path.is_empty() && Path::new(exe_path).is_file();
         let final_status = if has_exe { status } else { "NOT_BUILT" };
         let final_class = if has_exe { status_class } else { "not-built" };
+        let source = build_source_for(project, &json!({"slug": slug}), slug);
+        let unsafe_reason = unsafe_build_reason(slug, name, &source);
+        let blocked = unsafe_reason.is_some();
+        let unsafe_reason_text = unsafe_reason.unwrap_or_default();
         cards.push(json!({
             "slug": slug,
             "name": name,
             "revision": if revision.is_empty() { "latest" } else { revision },
             "path": if exe_path.is_empty() { "not built yet" } else { exe_path },
             "folder": folder,
+            "folderAvailable": folder_available,
             "status": final_status,
             "statusClass": final_class,
             "installed": has_exe && (final_status == "INSTALLED" || final_status == "LOCAL"),
             "local": has_exe && final_status == "LOCAL",
             "queued": queued,
             "queueItem": queue_id,
+            "blocked": blocked,
+            "unsafeReason": unsafe_reason_text,
         }));
     };
     for item in &queue {
@@ -482,7 +832,11 @@ fn project_builds(project: &Value) -> Vec<Value> {
             if exe_path.is_empty() {
                 let run_exe = info.get("runExe").and_then(|v| v.as_str()).unwrap_or("");
                 if !run_exe.is_empty() {
-                    exe_path = work.join(format!("{}-run", slug)).join(run_exe).to_string_lossy().to_string();
+                    let candidate = work.join(format!("{}-run", slug)).join(run_exe);
+                    if candidate.is_file() { exe_path = candidate.to_string_lossy().to_string(); }
+                } else if let Some(exe_hint) = info.get("exe").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    let candidate = work.join(format!("{}-src", slug)).join(exe_hint);
+                    if candidate.is_file() { exe_path = candidate.to_string_lossy().to_string(); }
                 }
             }
             if !exe_path.is_empty() && Path::new(&exe_path).is_file() {
@@ -516,11 +870,16 @@ fn project_builds(project: &Value) -> Vec<Value> {
                     if let Ok(info) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
                         let ready = info.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
                         let run_exe = info.get("runExe").and_then(|v| v.as_str()).unwrap_or("");
-                        let exe_path = if run_exe.is_empty() {
-                            String::new()
-                        } else {
-                            work.join(format!("{}-run", slug)).join(run_exe).to_string_lossy().to_string()
+                        let mut exe_path = if run_exe.is_empty() { String::new() } else {
+                            let candidate = work.join(format!("{}-run", slug)).join(run_exe);
+                            if candidate.is_file() { candidate.to_string_lossy().to_string() } else { String::new() }
                         };
+                        if exe_path.is_empty() {
+                            if let Some(exe_hint) = info.get("exe").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                                let candidate = work.join(format!("{}-src", slug)).join(exe_hint);
+                                if candidate.is_file() { exe_path = candidate.to_string_lossy().to_string(); }
+                            }
+                        }
                         if ready {
                             let name = info.get("display").and_then(|v| v.as_str()).unwrap_or(&slug);
                             let rev = info.get("version").and_then(|v| v.as_str()).unwrap_or("latest");
@@ -540,7 +899,6 @@ fn project_builds(project: &Value) -> Vec<Value> {
 fn queue_rows(project: &Value) -> Vec<Value> {
     project.get("run_queue").and_then(|v| v.as_array()).cloned().unwrap_or_default()
         .into_iter().map(|item| {
-            let profile_key = normalize_profile(item.get("profile").and_then(|v| v.as_str()).unwrap_or("series-s"));
             let kit_raw = item.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard");
             let paused = item.get("paused").and_then(|v| v.as_bool()).unwrap_or(false);
             let status = if paused {
@@ -558,11 +916,10 @@ fn queue_rows(project: &Value) -> Vec<Value> {
                 "slug": item.get("slug").and_then(|v| v.as_str()).unwrap_or(""),
                 "name": item.get("name").or_else(|| item.get("slug")).and_then(|v| v.as_str()).unwrap_or(""),
                 "revision": item.get("revision").and_then(|v| v.as_str()).unwrap_or("latest"),
-                "profile": if profile_key == "series-x" { "Series X" } else { "Series S" },
-                "profileKey": profile_key,
                 "testKit": kit_label(kit_raw),
                 "testKitKey": normalize_kit(kit_raw),
                 "status": status,
+                "lastResult": item.get("last_result").and_then(|v| v.as_str()).unwrap_or(""),
                 "paused": paused,
             })
         }).collect()
@@ -725,66 +1082,503 @@ fn normalize_results_screen(screen: &mut Value) {
     }
 }
 
+fn json_num(value: Option<&Value>) -> Option<f64> {
+    let num = match value {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    num.filter(|n| n.is_finite())
+}
+
+fn json_text(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn round2(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
+fn put_text(map: &mut serde_json::Map<String, Value>, key: &str, value: &str) {
+    if !value.is_empty() { map.insert(key.to_string(), json!(value)); }
+}
+
+/// Path as Explorer and the UI need it: no `\\?\` prefix (fs::canonicalize adds it) and no forward slashes.
+fn display_path(path: &Path) -> String {
+    let text = path.to_string_lossy().to_string();
+    if !cfg!(windows) {
+        return text;
+    }
+    let text = text.replace('/', "\\");
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{}", rest);
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return rest.to_string();
+    }
+    text
+}
+
+fn is_zip_path(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("zip")).unwrap_or(false)
+}
+
+fn file_modified_ms(path: &Path) -> Option<u64> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    modified.duration_since(UNIX_EPOCH).ok().map(|d| d.as_millis() as u64)
+}
+
+/// Stable id of an imported run: a hash of its ZIP path, so a rerun that overwrites the ZIP keeps its id.
+fn result_run_id(path: &Path) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(display_path(path).to_lowercase().as_bytes());
+    let digest = format!("{:x}", hasher.finalize());
+    digest[..16].to_string()
+}
+
+/// JSON read from one imported result ZIP (FairBench or Standard Kit). Missing files stay Null.
+#[derive(Default)]
+struct ResultZip {
+    screen: Value,
+    gate: Value,
+    fair: Value,
+    /// Last prologue/openworld summary in the ZIP (else run.json), with its pass name: the history row.
+    summary: Value,
+    pass_name: String,
+    prologue: Value,
+    openworld: Value,
+    run: Value,
+    run_summary: Value,
+    run_info: Value,
+    build_info: Value,
+    pc_info: Value,
+    metrics: Vec<Value>,
+    has_png: bool,
+}
+
+fn read_result_zip(path: &Path) -> Option<ResultZip> {
+    let file = fs::File::open(path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let mut data = ResultZip { pass_name: "prologue".to_string(), ..Default::default() };
+    let names: Vec<String> = (0..archive.len()).filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string())).collect();
+    for name in names {
+        let base = Path::new(&name).file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if base == "results_screen.png" {
+            data.has_png = true;
+            continue;
+        }
+        let is_metrics = base.starts_with("metrics_pass") && base.ends_with(".json");
+        let is_known = matches!(base,
+            "results_screen.json" | "gate_receipt.json" | "fair.json" | "openworld.json" | "prologue.json" | "run.json" |
+            "run_summary.json" | "run-info.json" | "build-info.json" | "pc-info.json");
+        if !is_metrics && !is_known { continue; }
+        let Ok(mut entry) = archive.by_name(&name) else { continue; };
+        let mut text = String::new();
+        if std::io::Read::read_to_string(&mut entry, &mut text).is_err() { continue; }
+        let Ok(val) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else { continue; };
+        match base {
+            "results_screen.json" => data.screen = val,
+            "gate_receipt.json" => data.gate = val,
+            "fair.json" => data.fair = val,
+            "openworld.json" => { data.pass_name = "openworld".into(); data.summary = val.clone(); data.openworld = val; }
+            "prologue.json" => { data.pass_name = "prologue".into(); data.summary = val.clone(); data.prologue = val; }
+            "run.json" => { if data.summary.is_null() { data.summary = val.clone(); } data.run = val; }
+            "run_summary.json" => data.run_summary = val,
+            "run-info.json" => data.run_info = val,
+            "build-info.json" => data.build_info = val,
+            "pc-info.json" => data.pc_info = val,
+            _ => data.metrics.push(val),
+        }
+    }
+    Some(data)
+}
+
+fn preset_label(value: &str) -> String {
+    let text = value.trim();
+    match text.to_ascii_lowercase().replace(' ', "-").as_str() {
+        "series-s" => "Series S".to_string(),
+        "series-x" => "Series X".to_string(),
+        _ => text.to_string(),
+    }
+}
+
+fn preset_from_stem(stem: &str) -> String {
+    let lower = stem.to_ascii_lowercase();
+    if lower.contains("series-s") || lower.ends_with("-ss") {
+        "Series S".to_string()
+    } else if lower.contains("series-x") || lower.ends_with("-sx") {
+        "Series X".to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// Build name and version from a result ZIP name: `<name>-ss` or `fairbench_<name>_<version>_series-s`.
+fn build_from_stem(stem: &str) -> (String, String) {
+    let name = stem.trim_end_matches("-ss").trim_end_matches("-sx");
+    let Some(rest) = name.strip_prefix("fairbench_") else {
+        return (name.to_string(), String::new());
+    };
+    let core = match rest.find("_series-") {
+        Some(pos) => &rest[..pos],
+        None => rest,
+    };
+    match core.rsplit_once('_') {
+        Some((build, version)) => (build.to_string(), version.to_string()),
+        None => (core.to_string(), String::new()),
+    }
+}
+
+/// Build name, version or tag, and short commit of one imported run.
+fn result_run_build(data: &ResultZip, stem: &str) -> (String, String, String) {
+    let (stem_name, stem_version) = build_from_stem(stem);
+    if !data.build_info.is_null() {
+        let mut name = json_text(data.build_info.get("display"));
+        if name.is_empty() { name = json_text(data.build_info.get("name")); }
+        if name.is_empty() { name = stem_name; }
+        let commit: String = json_text(data.build_info.get("commit")).chars().take(8).collect();
+        return (name, json_text(data.build_info.get("version")), commit);
+    }
+    let tag = json_text(data.screen.pointer("/systemSpecification/Build Commit & Tag"));
+    if let Some((name, reference)) = tag.split_once('@') {
+        let name = name.trim().to_string();
+        let reference = reference.trim().to_string();
+        if !name.is_empty() {
+            let is_hash = reference.len() >= 7 && reference.chars().all(|c| c.is_ascii_hexdigit());
+            if is_hash {
+                let commit: String = reference.chars().take(8).collect();
+                return (name, String::new(), commit);
+            }
+            return (name, reference, String::new());
+        }
+    }
+    (stem_name, stem_version, String::new())
+}
+
+fn result_run_preset(data: &ResultZip, stem: &str) -> String {
+    let candidates = [
+        data.screen.pointer("/settings/Preset Name"),
+        data.fair.get("profile"),
+        data.fair.get("console"),
+        data.openworld.get("console"),
+        data.prologue.get("console"),
+    ];
+    for value in candidates {
+        let label = preset_label(&json_text(value));
+        if !label.is_empty() { return label; }
+    }
+    preset_from_stem(stem)
+}
+
+/// When the run happened, as the ISO text stored in the ZIP (UTC for FairBench, local time for the Standard Kit).
+fn result_run_date(data: &ResultZip) -> String {
+    let finished = [
+        data.screen.get("generatedUtc"),
+        data.run_summary.get("finishedUtc"),
+        data.run_summary.get("startedUtc"),
+    ];
+    for value in finished {
+        let text = json_text(value);
+        if !text.is_empty() { return text; }
+    }
+    let mut last_pass = String::new();
+    for summary in [&data.prologue, &data.openworld, &data.run] {
+        let started = json_text(summary.get("started"));
+        if started > last_pass { last_pass = started; }
+    }
+    if last_pass.is_empty() { json_text(data.run_info.get("started")) } else { last_pass }
+}
+
+fn result_run_status(data: &ResultZip) -> String {
+    let overall = json_text(data.run_summary.get("overallStatus")).to_lowercase().replace('_', " ");
+    let mut chars = overall.chars();
+    if let Some(first) = chars.next() {
+        return first.to_uppercase().collect::<String>() + chars.as_str();
+    }
+    let crashed = [&data.prologue, &data.openworld, &data.run].iter()
+        .any(|summary| summary.get("crashed").and_then(|v| v.as_bool()).unwrap_or(false));
+    let status = if crashed {
+        "Crashed"
+    } else if !data.summary.is_null() {
+        "Completed"
+    } else if !data.screen.is_null() {
+        "Recorded"
+    } else {
+        "No summary"
+    };
+    status.to_string()
+}
+
+fn summary_avg_fps(summary: &Value) -> Option<f64> {
+    json_num(summary.get("avg_fps"))
+        .or_else(|| json_num(summary.get("frametime_avg_fps")))
+        .or_else(|| json_num(summary.pointer("/frame_times/avg_fps")))
+}
+
+fn summary_p99_ms(summary: &Value) -> Option<f64> {
+    json_num(summary.get("p99_ms")).or_else(|| json_num(summary.pointer("/frame_times/p99_ms")))
+}
+
+/// Worst P99 frame time over the passes: per-pass metrics when the ZIP has them, else the pass summaries.
+fn result_run_p99_ms(data: &ResultZip) -> Option<f64> {
+    let metrics = data.metrics.iter()
+        .filter_map(|m| json_num(m.pointer("/presentmon/p99Ms")))
+        .reduce(f64::max);
+    if metrics.is_some() { return metrics; }
+    let mut worst: Option<f64> = None;
+    for summary in [&data.prologue, &data.openworld, &data.run] {
+        if let Some(p99) = summary_p99_ms(summary) {
+            worst = Some(worst.map(|w| w.max(p99)).unwrap_or(p99));
+        }
+    }
+    worst
+}
+
+fn summary_pass_row(name: &str, summary: &Value) -> Value {
+    let crashed = summary.get("crashed").and_then(|v| v.as_bool()).unwrap_or(false);
+    json!({
+        "pass": name,
+        "avgFps": summary_avg_fps(summary),
+        "minFps": json_num(summary.get("min_fps")),
+        "maxFps": json_num(summary.get("max_fps")),
+        "low1Fps": json_num(summary.get("low1_fps")),
+        "low01Fps": json_num(summary.get("low01_fps")),
+        "frames": json_num(summary.get("total_frames")),
+        "timeSec": json_num(summary.get("world_seconds")),
+        "status": if crashed { "CRASHED" } else { "COMPLETED" },
+    })
+}
+
+/// Detail data in the results_screen.json shape for ZIPs without that file, built from the kit's pass summaries.
+/// Totals follow run_fairbench.ps1: time-weighted average FPS, and the worst pass for Min, 1% and 0.1% Low.
+fn summary_results_screen(data: &ResultZip, stem: &str, preset: &str) -> Value {
+    let mut passes: Vec<Value> = Vec::new();
+    if !data.prologue.is_null() { passes.push(summary_pass_row("prologue", &data.prologue)); }
+    if !data.openworld.is_null() { passes.push(summary_pass_row("openworld", &data.openworld)); }
+    if passes.is_empty() { passes.push(summary_pass_row("run", &data.run)); }
+
+    let column = |key: &str| -> Vec<f64> { passes.iter().filter_map(|row| json_num(row.get(key))).collect() };
+    let lowest = |key: &str| -> Option<f64> { column(key).into_iter().reduce(f64::min) };
+    let highest = |key: &str| -> Option<f64> { column(key).into_iter().reduce(f64::max) };
+    let total = |key: &str| -> Option<f64> { column(key).into_iter().reduce(|a, b| a + b) };
+
+    let mut rated: Vec<(f64, f64)> = Vec::new();
+    for row in &passes {
+        if let Some(avg) = json_num(row.get("avgFps")) {
+            rated.push((avg, json_num(row.get("timeSec")).unwrap_or(0.0)));
+        }
+    }
+    let timed = rated.iter().all(|pass| pass.1 > 0.0);
+    let mut weighted = 0.0_f64;
+    let mut weight = 0.0_f64;
+    for (avg, secs) in &rated {
+        let share = if timed { *secs } else { 1.0 };
+        weighted += *avg * share;
+        weight += share;
+    }
+    let average = if weight > 0.0 { Some(round2(weighted / weight)) } else { None };
+
+    let (name, version, commit) = result_run_build(data, stem);
+    let reference = if version.is_empty() {
+        commit
+    } else if commit.is_empty() {
+        version.clone()
+    } else {
+        format!("{} ({})", version, commit)
+    };
+    let build_tag = if reference.is_empty() { name } else { format!("{} @ {}", name, reference) };
+    let gpus = data.pc_info.get("gpus").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    // Virtual display adapters can come first in the kit's list: prefer a real GPU vendor.
+    let gpu = gpus.iter().find(|g| {
+        let gpu_name = json_text(g.get("name")).to_ascii_lowercase();
+        ["nvidia", "geforce", "amd", "radeon", "intel"].iter().any(|vendor| gpu_name.contains(*vendor))
+    }).or_else(|| gpus.first()).cloned().unwrap_or(Value::Null);
+    let vram_mb = json_num(data.openworld.get("vram_total_mb"))
+        .or_else(|| json_num(data.prologue.get("vram_total_mb")))
+        .or_else(|| json_num(data.run.get("vram_total_mb")));
+
+    let mut spec = serde_json::Map::new();
+    put_text(&mut spec, "Game Version", &version);
+    put_text(&mut spec, "Build Commit & Tag", &build_tag);
+    put_text(&mut spec, "GPU Model", &json_text(gpu.get("name")));
+    if let Some(mb) = vram_mb { spec.insert("GPU Memory (MB)".to_string(), json!(mb.round() as i64)); }
+    put_text(&mut spec, "GPU Driver Version", &json_text(gpu.get("driver")));
+    put_text(&mut spec, "CPU Model", &json_text(data.pc_info.get("cpu")));
+    put_text(&mut spec, "System Memory (GB)", &json_text(data.pc_info.get("ramGb")));
+    put_text(&mut spec, "OS Name", &json_text(data.pc_info.get("windows")));
+
+    let mut settings = serde_json::Map::new();
+    put_text(&mut settings, "Preset Name", preset);
+    put_text(&mut settings, "Maximum FPS", &json_text(data.fair.get("fps")));
+    put_text(&mut settings, "Test Standard", &json_text(data.fair.get("standard")));
+    if let Some(own) = data.fair.get("ranOnOwnSettings").and_then(|v| v.as_bool()) {
+        put_text(&mut settings, "Ran On Own Settings", if own { "Yes" } else { "No" });
+    }
+
+    let mut ray_tracing = serde_json::Map::new();
+    put_text(&mut ray_tracing, "Prologue", &json_text(data.prologue.get("ray_tracing")));
+    put_text(&mut ray_tracing, "Open World", &json_text(data.openworld.get("ray_tracing")));
+
+    let gate_status = |key: &str| -> Value {
+        data.gate.pointer(&format!("/gates/{}/status", key)).cloned().unwrap_or(Value::Null)
+    };
+    json!({
+        "runId": stem,
+        "synthesized": true,
+        "results": {
+            "Average FPS": average,
+            "Min FPS": lowest("minFps"),
+            "Max FPS": highest("maxFps"),
+            "1% Low FPS": lowest("low1Fps"),
+            "0.1% Low FPS": lowest("low01Fps"),
+            "Time": total("timeSec"),
+            "Number of Frames": total("frames"),
+            "Per-Pass Breakdown": passes,
+        },
+        "systemSpecification": spec,
+        "settings": settings,
+        "rayTracing": ray_tracing,
+        "integrityGateStrip": {
+            "G1": gate_status("G1"),
+            "G2": gate_status("G2"),
+            "G3": gate_status("G3"),
+            "G4": gate_status("G4"),
+            "Item 5": gate_status("Item5"),
+            "consoleValuesHeld": data.fair.get("consoleValuesHeld").and_then(|v| v.as_bool()),
+        },
+    })
+}
+
+/// One entry of `results.runs`: what the Results selector, detail view and ranking need for a readable ZIP.
+fn result_run_entry(run_id: &str, path: &Path, data: &ResultZip, history: &Value) -> Value {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("result");
+    let has_screen = !data.screen.is_null();
+    let has_summary = !data.summary.is_null();
+    let fairbench = has_screen || !data.gate.is_null() || !data.run_summary.is_null() || !data.metrics.is_empty();
+    let (build, version, commit) = result_run_build(data, stem);
+    let profile = result_run_preset(data, stem);
+    let screen = if has_screen {
+        data.screen.clone()
+    } else if has_summary {
+        summary_results_screen(data, stem, &profile)
+    } else {
+        json!({})
+    };
+    let low1 = json_num(screen.pointer("/results/1% Low FPS"));
+    let p99 = result_run_p99_ms(data);
+    // Without a P99 the closest figure is the frame time of the 1% Low; the UI marks it as derived.
+    let frame_time = p99.or_else(|| low1.filter(|fps| *fps > 0.0).map(|fps| round2(1000.0 / fps)));
+    let zip_path = display_path(path);
+    json!({
+        "id": run_id,
+        "label": stem,
+        "build": build,
+        "version": version,
+        "commit": commit,
+        "kit": if fairbench { "FairBench Kit" } else { "Standard Kit" },
+        "profile": profile,
+        "date": result_run_date(data),
+        "timestamp": file_modified_ms(path),
+        "zip_path": zip_path,
+        "importPath": zip_path,
+        "status": result_run_status(data),
+        "hasScreen": has_screen,
+        "hasSummary": has_summary,
+        "hasPng": data.has_png,
+        "avgFps": json_num(screen.pointer("/results/Average FPS")),
+        "low1Fps": low1,
+        "low01Fps": json_num(screen.pointer("/results/0.1% Low FPS")),
+        "frameTimeMs": frame_time,
+        "frameTimeDerived": p99.is_none() && frame_time.is_some(),
+        "screen": screen,
+        "gateReceipt": if data.gate.is_null() { json!({}) } else { data.gate.clone() },
+        "fair": if data.fair.is_null() { json!({}) } else { data.fair.clone() },
+        "gateOverall": json_text(data.gate.get("overall")),
+        "consoleValuesHeld": data.fair.get("consoleValuesHeld").and_then(|v| v.as_bool()),
+        "history": history,
+    })
+}
+
+/// `results.runs` entry for an import whose ZIP is gone (empty `zip_path`) or damaged: listed, with no metrics.
+fn unavailable_run_entry(run_id: &str, path: &Path) -> Value {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("result");
+    let (build, version) = build_from_stem(stem);
+    let on_disk = path.is_file();
+    json!({
+        "id": run_id,
+        "label": stem,
+        "build": build,
+        "version": version,
+        "commit": "",
+        "kit": "",
+        "profile": preset_from_stem(stem),
+        "date": "",
+        "timestamp": file_modified_ms(path),
+        "zip_path": if on_disk { display_path(path) } else { String::new() },
+        "importPath": display_path(path),
+        "status": if on_disk { "Unreadable ZIP" } else { "ZIP missing" },
+        "hasScreen": false,
+        "hasSummary": false,
+        "hasPng": false,
+        "avgFps": null,
+        "low1Fps": null,
+        "low01Fps": null,
+        "frameTimeMs": null,
+        "frameTimeDerived": false,
+        "screen": {},
+        "gateReceipt": {},
+        "fair": {},
+        "gateOverall": "",
+        "consoleValuesHeld": null,
+        "history": null,
+    })
+}
+
 fn results_data(project: &Value) -> Value {
     let mut history: Vec<Value> = Vec::new();
+    let mut runs: Vec<Value> = Vec::new();
+    let mut seen_runs: HashSet<String> = HashSet::new();
     let mut latest_screen = Value::Object(Default::default());
     let mut latest_gate = Value::Object(Default::default());
     let mut latest_fair = Value::Object(Default::default());
     let mut latest_held: Option<bool> = None;
     let mut latest_label = String::new();
+    let mut screen_label = String::new();
+    let mut latest_has_screen = false;
     let mut latest_gates = Value::Object(Default::default());
     let imports = project.get("imports").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     // newest last; process in order so latest screen/gate override
     for import in &imports {
         let Some(p) = import.as_str().map(PathBuf::from) else { continue; };
-        if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("zip") { continue; }
-        let Ok(file) = fs::File::open(&p) else { continue; };
-        let Ok(mut archive) = zip::ZipArchive::new(file) else { continue; };
-        let mut screen = Value::Null;
-        let mut gate = Value::Null;
-        let mut fair = Value::Null;
-        let mut summary = Value::Null;
-        let mut pass_name = "prologue".to_string();
-        let names: Vec<String> = (0..archive.len()).filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string())).collect();
-        for name in names {
-            let base = Path::new(&name).file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if base == "results_screen.json" || base == "gate_receipt.json" || base == "fair.json" ||
-               base == "openworld.json" || base == "prologue.json" || base == "run.json" {
-                if let Ok(mut entry) = archive.by_name(&name) {
-                    let mut text = String::new();
-                    if std::io::Read::read_to_string(&mut entry, &mut text).is_ok() {
-                        if let Ok(val) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
-                            match base {
-                                "results_screen.json" => screen = val,
-                                "gate_receipt.json" => gate = val,
-                                "fair.json" => fair = val,
-                                "openworld.json" => { pass_name = "openworld".into(); summary = val; }
-                                "prologue.json" => { pass_name = "prologue".into(); summary = val; }
-                                "run.json" => { if summary.is_null() { summary = val; } }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if !screen.is_null() {
-            normalize_results_screen(&mut screen);
+        if !is_zip_path(&p) { continue; }
+        let run_id = result_run_id(&p);
+        let parsed = if p.is_file() { read_result_zip(&p) } else { None };
+        let Some(mut data) = parsed else {
+            if seen_runs.insert(run_id.clone()) { runs.push(unavailable_run_entry(&run_id, &p)); }
+            continue;
+        };
+        if !data.screen.is_null() {
+            normalize_results_screen(&mut data.screen);
         }
         let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("result").to_string();
         let run_name = stem.trim_end_matches("-ss").trim_end_matches("-sx");
-        let label = format!("{} / {}", run_name, pass_name);
+        let label = format!("{} / {}", run_name, data.pass_name);
+        let summary = &data.summary;
         let capture = summary.get("avg_fps").cloned().unwrap_or(Value::Null);
         let game = summary.get("frametime_avg_fps").cloned().or_else(|| summary.pointer("/frame_times/avg_fps").cloned()).unwrap_or(Value::Null);
         let p99 = summary.get("p99_ms").cloned().or_else(|| summary.pointer("/frame_times/p99_ms").cloned()).unwrap_or(Value::Null);
         let ram = summary.get("ram_ws_peak_mb").cloned().unwrap_or(Value::Null);
         let crashed = summary.get("crashed").and_then(|v| v.as_bool()).unwrap_or(false);
-        let gate_overall = gate.get("overall").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let held = fair.get("consoleValuesHeld").and_then(|v| v.as_bool());
-        history.push(json!({
+        let gate_overall = data.gate.get("overall").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let held = data.fair.get("consoleValuesHeld").and_then(|v| v.as_bool());
+        let row = json!({
             "label": label,
             "scope": "Imported",
-            "pass": pass_name,
+            "pass": data.pass_name,
             "status": if crashed { "Crashed" } else if summary.is_null() { "Recorded" } else { "Recorded" },
             "capture": capture,
             "game": game,
@@ -792,19 +1586,26 @@ fn results_data(project: &Value) -> Value {
             "ram": ram,
             "gateOverall": gate_overall,
             "consoleValuesHeld": held,
-        }));
-        if !screen.is_null() || !gate.is_null() || history.len() == imports.len() {
-            if !screen.is_null() { latest_screen = screen; }
-            if !gate.is_null() { latest_gate = gate; }
-            if !fair.is_null() { latest_fair = fair; }
+        });
+        if seen_runs.insert(run_id.clone()) {
+            runs.push(result_run_entry(&run_id, &p, &data, &row));
+        }
+        history.push(row);
+        latest_label = label.clone();
+        latest_has_screen = !data.screen.is_null();
+        if !data.screen.is_null() || !data.gate.is_null() {
+            if !data.screen.is_null() { latest_screen = data.screen; screen_label = label; }
+            if !data.gate.is_null() { latest_gate = data.gate; }
+            if !data.fair.is_null() { latest_fair = data.fair; }
             if held.is_some() { latest_held = held; }
-            latest_label = label;
             latest_gates = latest_gate.get("gates").cloned().unwrap_or(json!({}));
         }
     }
     let gate_overall = latest_gate.get("overall").and_then(|v| v.as_str()).unwrap_or("").to_string();
     json!({
         "latestLabel": latest_label,
+        "latestHasScreen": latest_has_screen,
+        "screenLabel": screen_label,
         "screen": latest_screen,
         "gateReceipt": latest_gate,
         "fair": latest_fair,
@@ -813,6 +1614,7 @@ fn results_data(project: &Value) -> Value {
         "consoleValuesHeld": latest_held,
         "gates": latest_gates,
         "count": history.len(),
+        "runs": runs,
     })
 }
 
@@ -929,11 +1731,16 @@ fn settings_data(state: &Value, project: &Value) -> Value {
         ("ref", "Default tag or commit", "Optional ref"),
         ("presentmon", "PresentMon executable", "Override path"),
         ("zip_output", "ZIP output folder", "Blank uses kit default"),
-    ].iter().map(|(key, label, desc)| json!({
-        "key": key, "label": label, "desc": desc,
-        "value": project.get(*key).and_then(|v| v.as_str()).unwrap_or("")
-    })).collect::<Vec<_>>();
-    let profile = normalize_profile(project.get("profile").and_then(|v| v.as_str()).unwrap_or("series-s"));
+        ("disk_guard_gb", "Run disk guard (GB)", "Stop a run that grows kit/build folders past this; default 20 GB, 5 GB free floor"),
+    ].iter().map(|(key, label, desc)| {
+        let value = if *key == "disk_guard_gb" {
+            let limit = project_disk_guard_gb(project);
+            if limit.fract() == 0.0 { format!("{:.0}", limit) } else { format!("{}", limit) }
+        } else {
+            project.get(*key).and_then(|v| v.as_str()).unwrap_or("").to_string()
+        };
+        json!({ "key": key, "label": label, "desc": desc, "value": value })
+    }).collect::<Vec<_>>();
     let background_image = project.get("background_image").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let background_image_data = if background_image.is_empty() {
         String::new()
@@ -953,13 +1760,14 @@ fn settings_data(state: &Value, project: &Value) -> Value {
         "kitRoot": kit_root,
         "projectRoot": project.get("root").and_then(|v| v.as_str()).unwrap_or(""),
         "testKit": kit_label(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard")),
-        "profile": if profile == "series-x" { "Series X" } else { "Series S" },
         "theme": current_theme_id(state, &themes),
         "themeOptions": theme_names,
         "background_image": background_image,
         "background_image_data": background_image_data,
         "background_dim": background_dim,
         "background_blur": background_blur,
+        "diskGuardGb": project_disk_guard_gb(project),
+        "diskGuardMinFreeGb": RUN_MIN_FREE_GB,
         "animate_launcher": true,
         "update_channel": "stable",
         "statePath": state_path().to_string_lossy(),
@@ -968,7 +1776,6 @@ fn settings_data(state: &Value, project: &Value) -> Value {
 
 fn full_state(project: &Value, state: &Value, live: Value, status: &str) -> Value {
     let test_kit = kit_label(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard"));
-    let profile = normalize_profile(project.get("profile").and_then(|v| v.as_str()).unwrap_or("series-s"));
     json!({
         "project": {
             "name": project.get("name").and_then(|v| v.as_str()).unwrap_or("Bench Studio"),
@@ -976,8 +1783,6 @@ fn full_state(project: &Value, state: &Value, live: Value, status: &str) -> Valu
             "mode": project.get("mode").and_then(|v| v.as_str()).unwrap_or(""),
             "testKit": test_kit,
             "testKitOptions": ["Standard Kit", "FairBench Kit"],
-            "profile": if profile == "series-x" { "Series X" } else { "Series S" },
-            "profiles": ["Series S", "Series X"],
             "buildDir": project.get("build_dir").and_then(|v| v.as_str()).unwrap_or(""),
             "game": project.get("game").and_then(|v| v.as_str()).unwrap_or(""),
         },
@@ -1020,7 +1825,7 @@ fn live_status(state: &State<'_, AppState>) -> Value {
             return live;
         }
     }
-    json!({"state":"IDLE","running":false,"pass":"pass0_prologue -> pass3_city","elapsed":0.0,"fps":"-","vram":"-","label":""})
+    json!({"state":"IDLE","running":false,"pass":"pass0_prologue -> pass3_city","elapsed":0.0,"scene":"-","retry":"","frametime":"-","draws":"-","fps":"-","vram":"-","label":""})
 }
 
 #[tauri::command]
@@ -1049,11 +1854,7 @@ fn save_project_settings(payload: Value, state: State<'_, AppState>) -> Result<V
                     st["projects"][idx]["test_kit"] = json!(norm);
                     ok_msg = format!("Active kit: {}", kit_label(&norm));
                 }
-                "profile" => {
-                    let norm = normalize_profile(value.as_str().unwrap_or("series-s"));
-                    st["projects"][idx]["profile"] = json!(norm);
-                    ok_msg = format!("Profile: {}", if norm == "series-x" { "Series X" } else { "Series S" });
-                }
+                "profile" => {}
                 "background_dim" => {
                     let dim = value.as_f64().unwrap_or(0.90).clamp(0.15, 0.90);
                     st["projects"][idx]["background_dim"] = json!(dim);
@@ -1061,6 +1862,14 @@ fn save_project_settings(payload: Value, state: State<'_, AppState>) -> Result<V
                 "background_blur" => {
                     let blur = value.as_f64().unwrap_or(0.0).clamp(0.0, 24.0);
                     st["projects"][idx]["background_blur"] = json!(blur);
+                }
+                "disk_guard_gb" => {
+                    let limit = value.as_f64()
+                        .or_else(|| value.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                        .unwrap_or(RUN_GROWTH_LIMIT_GB)
+                        .clamp(1.0, 1000.0);
+                    st["projects"][idx]["disk_guard_gb"] = json!(limit);
+                    ok_msg = format!("Run disk guard: {:.0} GB", limit);
                 }
                 _ => {
                     st["projects"][idx][key.as_str()] = value.clone();
@@ -1127,8 +1936,23 @@ fn add_builds_batch(text: String) -> Result<Value, String> {
     {
         let idx = active_index(&st);
         let project = &mut st["projects"][idx];
-        let profile = normalize_profile(project.get("profile").and_then(|v| v.as_str()).unwrap_or("series-s"));
         let kit = normalize_kit(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard"));
+        for entry in &entries {
+            let (url, reference) = if let Some(pos) = entry.rfind('@') {
+                if pos > entry.find("://").map(|i| i + 3).unwrap_or(0) && !entry[pos + 1..].contains('/') {
+                    (entry[..pos].to_string(), entry[pos + 1..].to_string())
+                } else {
+                    (entry.clone(), String::new())
+                }
+            } else {
+                (entry.clone(), String::new())
+            };
+            let slug = slug_from_url(&url, &reference);
+            let name = url.trim_end_matches('/').rsplit('/').next().unwrap_or(&slug).trim_end_matches(".git").to_string();
+            if let Some(reason) = unsafe_build_reason(&slug, &name, &url) {
+                return Ok(json!({"ok": false, "message": reason}));
+            }
+        }
         if !project.get("run_queue").map(|v| v.is_array()).unwrap_or(false) {
             project["run_queue"] = json!([]);
         }
@@ -1149,7 +1973,6 @@ fn add_builds_batch(text: String) -> Result<Value, String> {
                 "slug": slug,
                 "name": name,
                 "revision": if reference.is_empty() { "latest" } else { &reference },
-                "profile": profile,
                 "test_kit": kit,
                 "source": url,
                 "exe_path": "",
@@ -1187,6 +2010,9 @@ fn import_local_build(path: String) -> Result<Value, String> {
         target.clone()
     };
     let name = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("local-build").to_string();
+    if let Some(reason) = unsafe_build_reason(&name, &name, exe.to_string_lossy().as_ref()) {
+        return Ok(json!({"ok": false, "message": reason}));
+    }
     let slug_base: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
     let digest = sha256_file(&exe);
     let slug = format!("{}-{}", slug_base.trim_matches('-'), &digest[..digest.len().min(6)]);
@@ -1213,11 +2039,10 @@ fn import_local_build(path: String) -> Result<Value, String> {
     write_state(&st)?;
     let msg = format!("Local build registered: {}", slug);
     let proj = active_project(&st);
-    let profile = normalize_profile(proj.get("profile").and_then(|v| v.as_str()).unwrap_or("series-s"));
     let kit = normalize_kit(proj.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard"));
     let item = json!({
         "id": next_id(), "slug": slug, "name": name, "revision": "local",
-        "profile": profile, "test_kit": kit, "source": "", "exe_path": exe.to_string_lossy(),
+        "test_kit": kit, "source": "", "exe_path": exe.to_string_lossy(),
         "paused": false, "status": "queued", "last_result": ""
     });
     let idx2 = active_index(&st);
@@ -1289,7 +2114,11 @@ fn pause_resume_queue(ids: Vec<String>) -> Result<Value, String> {
 
 #[tauri::command]
 fn open_folder(path: String) -> Value {
-    let p = PathBuf::from(path.trim());
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return json!({"ok": false, "message": "No folder path set."});
+    }
+    let p = PathBuf::from(trimmed);
     let target = if p.is_file() { p.parent().map(|x| x.to_path_buf()).unwrap_or(p.clone()) } else { p };
     if !target.exists() {
         return json!({"ok": false, "message": format!("Folder not found: {}", target.display())});
@@ -1299,6 +2128,117 @@ fn open_folder(path: String) -> Value {
         Ok(_) => json!({"ok": true, "message": "Opened folder"}),
         Err(err) => json!({"ok": false, "message": err.to_string()}),
     }
+}
+
+/// Accepts only an existing `.zip` file, so the webview cannot start other programs through Explorer.
+fn checked_result_zip(path: &str) -> Result<String, String> {
+    let text = display_path(Path::new(path.trim()));
+    if text.is_empty() {
+        return Err("No ZIP found".to_string());
+    }
+    let target = PathBuf::from(&text);
+    if !target.is_absolute() || !is_zip_path(&target) || text.contains('"') {
+        return Err(format!("Not a results ZIP: {}", text));
+    }
+    if !target.is_file() {
+        return Err(format!("No ZIP found: {}", text));
+    }
+    Ok(text)
+}
+
+/// Explorer parses its own command line: `/select,"<path>"` needs the quotes around the path only, and
+/// Command::arg would quote the whole argument. No shell is involved, and the path was checked for quotes.
+#[cfg(windows)]
+fn explorer_command(target: &str, select: bool) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new("explorer");
+    if select {
+        cmd.raw_arg(format!("/select,\"{}\"", target));
+    } else {
+        cmd.raw_arg(format!("\"{}\"", target));
+    }
+    cmd
+}
+
+#[cfg(not(windows))]
+fn explorer_command(target: &str, select: bool) -> Command {
+    let path = Path::new(target);
+    let mut cmd = Command::new("xdg-open");
+    cmd.arg(if select { path.parent().unwrap_or(path) } else { path });
+    cmd
+}
+
+fn open_in_explorer(path: &str, select: bool) -> Value {
+    let target = match checked_result_zip(path) {
+        Ok(target) => target,
+        Err(message) => return json!({"ok": false, "message": message}),
+    };
+    // No "message" on success: the UI reloads the whole state for results that carry one.
+    match explorer_command(&target, select).spawn() {
+        Ok(_) => json!({"ok": true, "path": target}),
+        Err(err) => json!({"ok": false, "message": format!("Could not start Explorer: {}", err)}),
+    }
+}
+
+/// Opens one results ZIP with its default program.
+#[tauri::command]
+fn open_result_zip(path: String) -> Value {
+    open_in_explorer(&path, false)
+}
+
+/// Opens the folder of one results ZIP with the file selected.
+#[tauri::command]
+fn open_result_zip_folder(path: String) -> Value {
+    open_in_explorer(&path, true)
+}
+
+#[tauri::command]
+fn open_elevated_logs_folder() -> Value {
+    let base = std::env::var_os("TEMP").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("LunaBench");
+    if let Err(err) = fs::create_dir_all(&dir) {
+        return json!({"ok": false, "message": format!("Could not create logs folder: {}", err)});
+    }
+    match Command::new("explorer").arg(dir.to_string_lossy().as_ref()).spawn() {
+        Ok(_) => json!({"ok": true}),
+        Err(err) => json!({"ok": false, "message": format!("Could not open logs folder: {}", err)}),
+    }
+}
+
+#[tauri::command]
+fn open_kit_zips_folder() -> Value {
+    let st = read_state();
+    let project = active_project(&st);
+    let Some(dir) = active_zips_dir(project) else {
+        return json!({"ok": false, "message": "Active kit folder not found."});
+    };
+    if let Err(err) = fs::create_dir_all(&dir) {
+        return json!({"ok": false, "message": format!("Could not create zips folder: {}", err)});
+    }
+    match Command::new("explorer").arg(dir.to_string_lossy().as_ref()).spawn() {
+        Ok(_) => json!({"ok": true}),
+        Err(err) => json!({"ok": false, "message": format!("Could not open zips folder: {}", err)}),
+    }
+}
+
+#[tauri::command]
+fn open_build_folder(slug: String) -> Value {
+    let slug = slug.trim();
+    if slug.is_empty() {
+        return json!({"ok": false, "message": "Select a build first."});
+    }
+    let st = read_state();
+    let project = active_project(&st);
+    for card in project_builds(project) {
+        if card.get("slug").and_then(|v| v.as_str()) == Some(slug) {
+            let folder = card.get("folder").and_then(|v| v.as_str()).unwrap_or("");
+            if !folder.is_empty() && Path::new(folder).is_dir() {
+                return open_folder(folder.to_string());
+            }
+            break;
+        }
+    }
+    json!({"ok": false, "message": "Build folder not created yet"})
 }
 
 #[tauri::command]
@@ -1317,7 +2257,7 @@ fn add_kit(path: Option<String>) -> Result<Value, String> {
         projects.push(json!({
             "name": name, "root": p.to_string_lossy(), "mode": if kit_mode == "fairbench" { "fairbench" } else { "activity" },
             "build_dir": "", "game": "", "presentmon": "", "source": "", "ref": "", "code": "", "only": "",
-            "imports": [], "zip_output": "", "test_kit": kit_mode, "profile": "series-s",
+            "imports": [], "zip_output": "", "test_kit": kit_mode,
             "run_queue": [], "local_builds": [], "build_registry": {}, "fairbench_root": if kit_mode == "fairbench" { p.to_string_lossy().to_string() } else { String::new() }
         }));
         st["active"] = json!(projects.len() - 1);
@@ -1380,6 +2320,10 @@ fn resolve_executable_path(project: &Value, item: &Value, slug: &str) -> String 
                         if candidate.is_file() {
                             return candidate.to_string_lossy().to_string();
                         }
+                    }
+                    let src_candidate = work.join(format!("{}-src", slug)).join(exe_hint);
+                    if src_candidate.is_file() {
+                        return src_candidate.to_string_lossy().to_string();
                     }
                 }
             }
@@ -1479,6 +2423,54 @@ fn repair_activity_kit_scripts(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn resolve_bench_profile(project: &Value, item: &Value, slug: &str) -> Option<Value> {
+    fn pick(container: &Value) -> Option<Value> {
+        container.get("bench_profile")
+            .or_else(|| container.get("benchProfile"))
+            .filter(|v| v.is_object())
+            .cloned()
+    }
+    if let Some(profile) = pick(item) {
+        return Some(profile);
+    }
+    if let Some(record) = project.get("build_registry").and_then(|v| v.get(slug)) {
+        if let Some(profile) = pick(record) {
+            return Some(profile);
+        }
+    }
+    pick(project)
+}
+
+fn bench_profile_string_list(profile: &Value, keys: &[&str]) -> Vec<String> {
+    for key in keys {
+        if let Some(value) = profile.get(*key) {
+            match value {
+                Value::Array(items) => {
+                    return items.iter()
+                        .filter_map(|item| item.as_str())
+                        .map(|text| text.to_string())
+                        .filter(|text| !text.trim().is_empty())
+                        .collect();
+                }
+                Value::String(text) if !text.trim().is_empty() => return vec![text.clone()],
+                _ => {}
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn push_bench_profile_list_arg(cmd: &mut tokio::process::Command, flag: &str, values: &[String]) {
+    if values.is_empty() {
+        return;
+    }
+    if values.len() == 1 {
+        cmd.arg(flag).arg(&values[0]);
+    } else if let Ok(encoded) = serde_json::to_string(values) {
+        cmd.arg(flag).arg(encoded);
+    }
+}
+
 fn prepare_run_for(slug: Option<String>, queue_mode: bool) -> Result<PreparedRun, String> {
     let st = read_state();
     let idx = active_index(&st);
@@ -1494,7 +2486,6 @@ fn prepare_run_for(slug: Option<String>, queue_mode: bool) -> Result<PreparedRun
             "slug": requested,
             "name": requested,
             "revision": "latest",
-            "profile": project.get("profile").and_then(|v| v.as_str()).unwrap_or("series-s"),
             "test_kit": project.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard"),
             "exe_path": ""
         }));
@@ -1520,35 +2511,82 @@ fn prepare_run_for(slug: Option<String>, queue_mode: bool) -> Result<PreparedRun
     if target_slug.is_empty() {
         return prepare_fail(item_id.as_deref(), "No queued build selected.".to_string());
     }
-    if let Some(id) = item_id.as_deref() {
-        set_queue_status(Some(id), "running", "");
-    }
     let exe_path = resolve_executable_path(&project, &item, &target_slug);
     let kit_raw = item.get("test_kit").and_then(|v| v.as_str())
         .or_else(|| project.get("test_kit").and_then(|v| v.as_str())).unwrap_or("standard");
     let game_exe = project.get("game").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let profile_key = normalize_profile(item.get("profile").and_then(|v| v.as_str())
-        .or_else(|| project.get("profile").and_then(|v| v.as_str())).unwrap_or("series-s"));
+    let bench_profile = resolve_bench_profile(&project, &item, &target_slug);
+    let explicit_profile = bench_profile.as_ref()
+        .and_then(|p| p.get("profile").or_else(|| p.get("kit_profile")).or_else(|| p.get("kitProfile")))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| project.get("kit_profile").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()))
+        .map(normalize_profile);
     let name = item.get("name").and_then(|v| v.as_str()).unwrap_or(&target_slug).to_string();
     let revision = item.get("revision").and_then(|v| v.as_str()).unwrap_or("latest").to_string();
+    let build_source = build_source_for(&project, &item, &target_slug);
+    if let Some(reason) = unsafe_build_reason(&target_slug, &name, &build_source) {
+        return prepare_fail(item_id.as_deref(), reason);
+    }
+    if exe_path.is_empty() || !Path::new(&exe_path).is_file() {
+        return prepare_fail(item_id.as_deref(), format!("Build '{}' is not built yet. Click Build first before running it.", name));
+    }
+    if let Some(id) = item_id.as_deref() {
+        set_queue_status(Some(id), "running", "");
+    }
     let standard_root = project_root(&project);
     let use_fairbench = normalize_kit(kit_raw) == "fairbench" || !standard_root.join("Start-Bench.ps1").is_file();
+    let assets_root = find_bundled_assets_root(&project);
+    let guard_stop_root;
     let mut command = if use_fairbench {
         let Some(root) = find_fairbench_root(&project) else {
             return prepare_fail(item_id.as_deref(), "FairBench Kit folder not found.".to_string());
         };
+        if let Some(assets) = &assets_root {
+            let src = assets.join("fairbench-kit").join("run_fairbench.ps1");
+            let dst = root.join("run_fairbench.ps1");
+            if src.is_file() {
+                if let Err(err) = copy_if_changed(&src, &dst) {
+                    return prepare_fail(item_id.as_deref(), format!("Could not sync FairBench runner from bundled assets: {}", err));
+                }
+            }
+        }
         if exe_path.is_empty() || !Path::new(&exe_path).is_file() {
             return prepare_fail(item_id.as_deref(), "Build executable not found. Install or import the build first.".to_string());
         }
+        guard_stop_root = root.clone();
         let runner = root.join("run_fairbench.ps1");
         let mut cmd = tokio::process::Command::new("powershell");
         cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
            .arg(runner)
            .arg("-ExePath").arg(&exe_path)
            .arg("-GameExe").arg(&game_exe)
-           .arg("-Profile").arg(&profile_key)
            .arg("-BuildName").arg(&name)
            .arg("-CommitId").arg(&revision);
+        if let Some(profile_key) = explicit_profile.as_deref() {
+            cmd.arg("-Profile").arg(profile_key);
+        }
+        if let Some(profile) = bench_profile.as_ref() {
+            cmd.arg("-NoLegacyFamilyDefaults");
+            let prefixes = bench_profile_string_list(profile, &["prefixes"]);
+            push_bench_profile_list_arg(&mut cmd, "-Prefixes", &prefixes);
+            let title_args = bench_profile_string_list(profile, &["title_args", "titleArgs"]);
+            push_bench_profile_list_arg(&mut cmd, "-TitleArgs", &title_args);
+            let launch_args = bench_profile_string_list(profile, &["launch_args", "launchArgs"]);
+            push_bench_profile_list_arg(&mut cmd, "-LaunchArgs", &launch_args);
+            if let Some(settings) = profile.get("settings_ini").or_else(|| profile.get("settingsIni")) {
+                if let Some(flag) = settings.as_bool() {
+                    cmd.arg("-SettingsIni").arg(if flag { "true" } else { "false" });
+                } else if let Some(text) = settings.as_str() {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        cmd.arg("-SettingsIni").arg(trimmed);
+                    }
+                }
+            }
+            let menu_dismiss = bench_profile_string_list(profile, &["menu_dismiss", "menuDismiss"]);
+            push_bench_profile_list_arg(&mut cmd, "-MenuDismiss", &menu_dismiss);
+        }
         let allow_no_etw = project.get("allow_no_etw").and_then(|v| v.as_bool()).unwrap_or(false)
             || project.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false)
             || std::env::var("BENCH_ALLOW_NO_ETW")
@@ -1560,27 +2598,56 @@ fn prepare_run_for(slug: Option<String>, queue_mode: bool) -> Result<PreparedRun
         cmd.current_dir(&root);
         cmd
     } else {
-        let root = standard_root;
+        let root = standard_root.clone();
+        if let Some(assets) = &assets_root {
+            let src_zip = assets.join("activity-bench-kit.zip");
+            if src_zip.is_file() {
+                let dst_zip = app_data_dir().join("kits").join("activity-bench-kit.zip");
+                if let Err(err) = copy_if_changed(&src_zip, &dst_zip) {
+                    return prepare_fail(item_id.as_deref(), format!("Could not sync activity kit ZIP from bundled assets: {}", err));
+                }
+            }
+        }
+        if let Err(err) = update_activity_catalog(&root) {
+            return prepare_fail(item_id.as_deref(), format!("Could not update activity kit catalog: {}", err));
+        }
         if let Err(err) = repair_activity_kit_scripts(&root) {
             return prepare_fail(item_id.as_deref(), format!("Could not prepare activity kit scripts: {}", err));
         }
+        grant_kit_read_acl(&root);
+        guard_stop_root = root.clone();
         let runner = root.join("Start-Bench.ps1");
         let mut cmd = tokio::process::Command::new("powershell");
         cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(runner)
            .arg("-Only").arg(&target_slug);
-        // Start-Bench.ps1 only accepts -Only; pass selected profile/build paths through environment.
-        cmd.env("BENCH_PROFILE", &profile_key)
-           .env("BENCH_BUILD_EXE", &exe_path)
+        // Start-Bench.ps1 only accepts -Only; pass selected build paths through environment.
+        if let Some(profile_key) = explicit_profile.as_deref() {
+            cmd.env("BENCH_PROFILE", profile_key);
+        }
+        let extra_existing = std::env::var("BENCH_EXTRA_ENV").unwrap_or_default();
+        cmd.env("BENCH_BUILD_EXE", &exe_path)
            .env("BENCH_GAME_EXE", &game_exe)
            .env("BENCH_BUILD_NAME", &name)
            .env("BENCH_BUILD_SLUG", &target_slug)
-           .env("BENCH_COMMIT_ID", &revision);
+           .env("BENCH_COMMIT_ID", &revision)
+           .env("BENCH_EXTRA_ENV", studio_extra_env(&extra_existing));
         cmd.current_dir(&root);
         cmd
     };
     command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let _ = &target_slug;
-    Ok(PreparedRun { command, item_id, name, kit_label: kit_label(kit_raw) })
+    let mut guard_paths = vec![guard_stop_root.clone()];
+    for key in ["build_dir", "cache_dir"] {
+        if let Some(path) = project.get(key).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+            guard_paths.push(PathBuf::from(path));
+        }
+    }
+    let guard_roots = normalize_guard_roots(guard_paths);
+    Ok(PreparedRun {
+        command, item_id, name, kit_label: kit_label(kit_raw),
+        disk_guard_gb: project_disk_guard_gb(&project),
+        guard_roots, guard_stop_root,
+    })
 }
 
 fn parse_metric_after(line: &str, key: &str) -> Option<String> {
@@ -1612,11 +2679,82 @@ fn update_job_metric(status: &Arc<Mutex<Value>>, field: &str, value: &str) {
     }
 }
 
+fn standard_bench_event(line: &str, status: &Arc<Mutex<Value>>, telemetry: &mut serde_json::Map<String, Value>) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() { return; }
+    let scene_tag = if let Some(pos) = trimmed.find(" : pid ") {
+        Some(trimmed[..pos].trim())
+    } else if let Some(pos) = trimmed.find(" : in the world after ") {
+        Some(trimmed[..pos].trim())
+    } else if let Some(pos) = trimmed.find(" crashed, never reached the world") {
+        Some(trimmed[..pos].trim())
+    } else if let Some(pos) = trimmed.find(" never reached the world while still compiling shaders") {
+        Some(trimmed[..pos].trim())
+    } else {
+        None
+    };
+    if let Some(tag) = scene_tag {
+        if !tag.is_empty() && !tag.contains(' ') {
+            update_job_metric(status, "scene", tag);
+            telemetry.insert("scene".to_string(), json!(tag));
+            if let Some(probe_pos) = tag.rfind("-probe") {
+                let num = &tag[probe_pos + 6..];
+                if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                    let retry = format!("probe {}", num);
+                    update_job_metric(status, "retry", &retry);
+                    telemetry.insert("retry".to_string(), json!(retry));
+                }
+            }
+        }
+    }
+    if let Some(pos) = trimmed.find("(retry ") {
+        let after = &trimmed[pos + 7..];
+        let num = after.split(" of ").next().unwrap_or(after).trim();
+        if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+            let total = after.split(" of ").nth(1)
+                .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+                .unwrap_or("");
+            let retry = if !total.is_empty() { format!("retry {}/{}", num, total) } else { format!("retry {}", num) };
+            update_job_metric(status, "retry", &retry);
+            telemetry.insert("retry".to_string(), json!(retry));
+        }
+    }
+    if trimmed.starts_with('"') {
+        if let Some(pos) = trimmed.find("\":") {
+            let key = &trimmed[1..pos];
+            let value = trimmed[pos + 2..].trim().trim_end_matches(',').trim().trim_matches('"');
+            if value.is_empty() || value == "null" { return; }
+            match key {
+                "avg_fps" | "frametime_avg_fps" => {
+                    update_job_metric(status, "fps", value);
+                    telemetry.insert("fps".to_string(), json!(value));
+                }
+                "median_ms" => {
+                    let formatted = format!("{} ms", value);
+                    update_job_metric(status, "frametime", &formatted);
+                    telemetry.insert("frametime".to_string(), json!(formatted));
+                }
+                "avg_draws" => {
+                    update_job_metric(status, "draws", value);
+                    telemetry.insert("draws".to_string(), json!(value));
+                }
+                "vram_peak_mb" => {
+                    let formatted = format!("{} MB", value);
+                    update_job_metric(status, "vram", &formatted);
+                    telemetry.insert("vram".to_string(), json!(formatted));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prepared: &PreparedRun) -> FinishedRun {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let zip_marker = Arc::new(Mutex::new(None::<String>));
     let cancel_marker = Arc::new(Mutex::new(None::<String>));
+    let elevated_handoff = Arc::new(Mutex::new(None::<String>));
     let status_arc = ctx.job_status.clone();
     let app_handle = ctx.app.clone();
     let mut tasks = Vec::new();
@@ -1625,11 +2763,16 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
         let status2 = status_arc.clone();
         let zip2 = zip_marker.clone();
         let cancel2 = cancel_marker.clone();
+        let handoff2 = elevated_handoff.clone();
         tasks.push(tokio::spawn(async move {
             use tokio::io::{AsyncBufReadExt, BufReader};
             let mut reader = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = reader.next_line().await {
                 let _ = app2.emit("run:log", json!({"stream":"stdout","line":line}));
+                let lower_line = line.to_ascii_lowercase();
+                if lower_line.contains("elevated window opened") && lower_line.contains("this one ends") {
+                    if let Ok(mut g) = handoff2.lock() { *g = Some(line.clone()); }
+                }
                 if let Some(value) = line.strip_prefix("FAIRBENCH_ZIP=") {
                     let path = value.trim().trim_matches('"').trim_matches('\'').to_string();
                     if !path.is_empty() { if let Ok(mut g) = zip2.lock() { *g = Some(path); } }
@@ -1640,6 +2783,7 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
                     let _ = app2.emit("run:status", json!({"event": line}));
                 }
                 let mut telemetry = serde_json::Map::new();
+                standard_bench_event(&line, &status2, &mut telemetry);
                 if let Some(fps) = parse_metric_after(&line, "fps=") {
                     update_job_metric(&status2, "fps", &fps);
                     telemetry.insert("fps".to_string(), json!(fps));
@@ -1664,12 +2808,56 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
             }
         }));
     }
+    let child_pid = child.id().map(|p| p.to_string()).unwrap_or_default();
+    let guard_enabled = prepared.disk_guard_gb > 0.0 && !prepared.guard_roots.is_empty();
+    let guard_baseline: u64 = if guard_enabled {
+        prepared.guard_roots.iter().map(|root| tree_bytes(root)).sum()
+    } else { 0 };
+    let guard_started = Instant::now();
+    let mut guard_tick = tokio::time::interval(RUN_GUARD_INTERVAL);
+    guard_tick.tick().await;
+    let mut guard_reason: Option<String> = None;
+    let mut exit_code = -1;
+    let mut wait_fut = Box::pin(child.wait());
+    loop {
+        tokio::select! {
+            result = &mut wait_fut => {
+                exit_code = result.ok().and_then(|status| status.code()).unwrap_or(-1);
+                break;
+            }
+            _ = guard_tick.tick() => {
+                if guard_enabled {
+                    if let Some(reason) = check_disk_guard(&prepared.guard_roots, guard_baseline, prepared.disk_guard_gb, RUN_MIN_FREE_GB) {
+                        guard_reason = Some(reason.clone());
+                        let _ = app_handle.emit("run:log", json!({"stream":"stderr","line": format!("Disk guard: {}", reason)}));
+                        let _ = app_handle.emit("run:status", json!({"event": "DISK_GUARD", "line": reason}));
+                        let _ = tokio::process::Command::new("taskkill")
+                            .args(["/PID", &child_pid, "/T", "/F"])
+                            .output().await;
+                        stop_guard_processes(&prepared.guard_stop_root, &prepared.guard_roots).await;
+                        break;
+                    }
+                    if guard_started.elapsed() >= Duration::from_secs(RUN_GUARD_MAX_HOURS * 3600) {
+                        let reason = format!("Run stopped: disk guard exceeded {} hours.", RUN_GUARD_MAX_HOURS);
+                        guard_reason = Some(reason.clone());
+                        let _ = app_handle.emit("run:log", json!({"stream":"stderr","line": format!("Disk guard: {}", reason)}));
+                        let _ = tokio::process::Command::new("taskkill")
+                            .args(["/PID", &child_pid, "/T", "/F"]).output().await;
+                        stop_guard_processes(&prepared.guard_stop_root, &prepared.guard_roots).await;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    drop(wait_fut);
+    grant_kit_read_acl(&prepared.guard_stop_root);
     for task in tasks { let _ = task.await; }
-    let exit_code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
     let zip = zip_marker.lock().ok().and_then(|g| g.clone());
     let cancel = cancel_marker.lock().ok().and_then(|g| g.clone());
+    let handoff = elevated_handoff.lock().ok().and_then(|g| g.clone());
     let _ = prepared;
-    FinishedRun { exit_code, zip_marker: zip, cancel_marker: cancel }
+    FinishedRun { exit_code, zip_marker: zip, cancel_marker: cancel, guard_reason, elevated_handoff: handoff }
 }
 
 async fn process_zip_marker(app: AppHandle, raw_path: String) -> bool {
@@ -1731,6 +2919,8 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
         let finished = monitor_child(&ctx, &mut child, &prepared).await;
         if let Ok(mut guard) = ctx.job_pid.lock() { *guard = None; }
         let aborted = ctx.abort_flag.lock().ok().map(|g| *g).unwrap_or(false);
+        let guard_reason = finished.guard_reason.clone();
+        let elevated_handoff = finished.elevated_handoff.clone();
         let had_zip = finished.zip_marker.is_some();
         let mut zip_ok = true;
         if let Some(marker) = finished.zip_marker {
@@ -1743,28 +2933,52 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
             let _ = failed_runs(active_project(&st));
             let _ = ctx.app.emit("run:completed", json!({"cancelled": marker, "ok": false}));
         }
-        let final_status = if aborted {
+        let handoff_waiting = elevated_handoff.is_some() && finished.exit_code == 0 && !aborted && !had_cancel && guard_reason.is_none();
+        let final_status = if guard_reason.is_some() {
+            "error"
+        } else if aborted {
             "cancelled"
         } else if had_cancel {
             "cancelled"
+        } else if handoff_waiting {
+            "waiting"
         } else if finished.exit_code == 0 && (!had_zip || zip_ok) {
             "completed"
         } else {
             "error"
         };
         if let Some(id) = prepared.item_id.as_deref() {
-            let detail = if final_status == "error" { format!("Exit {}", finished.exit_code) } else { String::new() };
+            let detail = if let Some(reason) = elevated_handoff.as_deref().filter(|_| handoff_waiting) {
+                format!("Elevated window opened; waiting for the elevated run. {}", reason)
+            } else if let Some(reason) = guard_reason.as_deref() {
+                reason.to_string()
+            } else if final_status == "error" {
+                format!("Exit {}", finished.exit_code)
+            } else {
+                String::new()
+            };
             set_queue_status(Some(id), final_status, &detail);
         }
         if let Ok(mut status) = ctx.job_status.lock() { *status = json!({}); }
         if let Ok(mut started) = ctx.started_at.lock() { *started = None; }
-        let _ = ctx.app.emit("run:status", json!({
-            "state": "FINISHED",
+        let outgoing_state = if handoff_waiting { "ELEVATED_HANDOFF" } else { "FINISHED" };
+        let mut finished_event = json!({
+            "state": outgoing_state,
             "code": finished.exit_code,
             "label": prepared.kit_label,
             "status": final_status,
-        }));
-        if !queue_mode || aborted {
+        });
+        if let Some(reason) = guard_reason.as_deref() {
+            finished_event["detail"] = json!(reason);
+        }
+        if handoff_waiting {
+            if let Some(reason) = elevated_handoff.as_deref() {
+                finished_event["detail"] = json!(reason);
+                finished_event["message"] = json!("Elevated window opened; waiting for the elevated run.");
+            }
+        }
+        let _ = ctx.app.emit("run:status", finished_event);
+        if !queue_mode || aborted || guard_reason.is_some() || handoff_waiting {
             break;
         }
         let still_queue = ctx.queue_running.lock().ok().map(|g| *g).unwrap_or(false);
@@ -1779,14 +2993,18 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
                     match next_prepared.command.spawn() {
                         Ok(next_child) => { next = Some((next_child, next_prepared)); break; }
                         Err(err) => {
+                            let message = format!("Failed to start run: {}", err);
                             if let Some(id) = next_prepared.item_id.as_deref() {
-                                set_queue_status(Some(id), "error", &format!("Failed to start run: {}", err));
+                                set_queue_status(Some(id), "error", &message);
                             }
+                            let _ = ctx.app.emit("run:log", json!({"stream":"stderr","line": message}));
                         }
                     }
                 }
                 Err(err) if err == "__QUEUE_EMPTY__" => break,
-                Err(_) => { /* prepare_fail already marked the item error; try next */ }
+                Err(err) => {
+                    let _ = ctx.app.emit("run:log", json!({"stream":"stderr","line": format!("Skipping queued item: {}", err)}));
+                }
             }
         }
         let Some((next_child, next_prepared)) = next else { break; };
@@ -1795,6 +3013,7 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
         let status_value = json!({
             "state": "RUNNING", "running": true,
             "pass": "pass0_prologue -> pass3_city", "elapsed": 0.0,
+            "scene": "-", "retry": "", "frametime": "-", "draws": "-",
             "fps": "-", "vram": "-", "label": next_prepared.kit_label
         });
         if let Ok(mut status) = ctx.job_status.lock() { *status = status_value; }
@@ -1821,17 +3040,20 @@ async fn spawn_run(app: AppHandle, state: &State<'_, AppState>, slug: Option<Str
         Err(message) => {
             if queue_mode { if let Ok(mut q) = state.queue_running.lock() { *q = false; } }
             let text = if message == "__QUEUE_EMPTY__" { "No unpaused queued items.".to_string() } else { message };
+            let _ = app.emit("run:log", json!({"stream":"stderr","line": format!("Run blocked: {}", text)}));
             return Ok(json!({"ok": false, "message": text}));
         }
     };
     let child = match prepared.command.spawn() {
         Ok(child) => child,
         Err(err) => {
+            let message = format!("Failed to start run: {}", err);
             if let Some(id) = prepared.item_id.as_deref() {
-                set_queue_status(Some(id), "error", &format!("Failed to start run: {}", err));
+                set_queue_status(Some(id), "error", &message);
             }
             if queue_mode { if let Ok(mut q) = state.queue_running.lock() { *q = false; } }
-            return Ok(json!({"ok": false, "message": format!("Failed to start run: {}", err)}));
+            let _ = app.emit("run:log", json!({"stream":"stderr","line": message}));
+            return Ok(json!({"ok": false, "message": message}));
         }
     };
     let pid = child.id();
@@ -1840,6 +3062,7 @@ async fn spawn_run(app: AppHandle, state: &State<'_, AppState>, slug: Option<Str
     let status_value = json!({
         "state": "RUNNING", "running": true,
         "pass": "pass0_prologue -> pass3_city", "elapsed": 0.0,
+        "scene": "-", "retry": "", "frametime": "-", "draws": "-",
         "fps": "-", "vram": "-", "label": prepared.kit_label
     });
     if let Ok(mut status) = state.job_status.lock() { *status = status_value.clone(); }
@@ -1928,16 +3151,18 @@ fn enqueue_build(slug: String) -> Result<Value, String> {
     };
     let name = card.get("name").and_then(|v| v.as_str()).unwrap_or(&slug).to_string();
     let revision = card.get("revision").and_then(|v| v.as_str()).unwrap_or("latest").to_string();
+    let source = build_source_for(&project, &json!({"slug": slug}), &slug);
+    if let Some(reason) = unsafe_build_reason(&slug, &name, &source) {
+        return Ok(json!({"ok": false, "message": reason}));
+    }
     let exe_path = card.get("path").and_then(|v| v.as_str())
         .filter(|p| Path::new(p).is_file()).unwrap_or("").to_string();
-    let profile = normalize_profile(project.get("profile").and_then(|v| v.as_str()).unwrap_or("series-s"));
     let kit = normalize_kit(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or("standard"));
     let item = json!({
         "id": next_id(),
         "slug": slug,
         "name": name,
         "revision": revision,
-        "profile": profile,
         "test_kit": kit,
         "source": "",
         "exe_path": exe_path,
@@ -1957,11 +3182,338 @@ fn enqueue_build(slug: String) -> Result<Value, String> {
     Ok(json!({"ok": true, "state": state_data, "message": msg}))
 }
 
+
+fn port_setup_script(source: &str) -> Result<String, String> {
+    let mut s = source.replace("\r\n", "\n");
+    let sel_start = s.find("# 5. Pick the builds").ok_or_else(|| "Setup script is missing the build-picker section.".to_string())?;
+    let sel_end = s[sel_start..].find("# 6. Runtime files").map(|i| sel_start + i)
+        .ok_or_else(|| "Setup script is missing the runtime-files section.".to_string())?;
+    let selection = "\n# Selection supplied by Luna Bench\n$chosen = @(Read-Catalog | Where-Object { $_.Name -eq $env:LUNA_BUILD_ID })\nif ($chosen.Count -ne 1) { Fail 'The selected catalog build could not be resolved.' }\nif ($env:LUNA_BUILD_REF) { $chosen[0].Version = $env:LUNA_BUILD_REF }\n\n";
+    s.replace_range(sel_start..sel_end, selection);
+    let game_start = s.find("# 2. The game").ok_or_else(|| "Setup script is missing the game step.".to_string())?;
+    let game_end = s[game_start..].find("# 3. Work folder").map(|i| game_start + i)
+        .ok_or_else(|| "Setup script is missing the work-folder step.".to_string())?;
+    s.replace_range(game_start..game_end, "");
+    let target = "Set-Content (Join-Path $Kit 'queue.txt')";
+    if s.matches(target).count() != 1 {
+        return Err("Setup script queue target was not found exactly once.".to_string());
+    }
+    s = s.replace(target, "Set-Content -LiteralPath $env:LUNA_BUILD_QUEUE");
+    let rl_start = s.find("function Read-Line([string]$p)").ok_or_else(|| "Setup script Read-Line helper was not found.".to_string())?;
+    let rl_end = s[rl_start..].find('\n').map(|i| rl_start + i + 1).unwrap_or(s.len());
+    s.replace_range(rl_start..rl_end, "function Read-Line([string]$p) { if ($p -match \"Continue anyway\\?\") { return \"y\" }; throw \"Setup needs attention: $p. Review the prerequisite above and retry.\" }\n");
+    if let Some(next_pos) = s.find("Write-Host '  Next:'") {
+        s.truncate(next_pos);
+    }
+    s = safeguard::add_compiling_log_ps(&s);
+    s = safeguard::add_nested_engine_build_ps(&s);
+    s = safeguard::add_libdeflate_retry_ps(&s);
+    s = safeguard::add_resilient_network_ps(&s);
+    Ok(format!("\u{feff}[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n{}", s))
+}
+
+fn write_build_queue_entry(root: &Path, slug: &str, entry: &str) -> Result<(), String> {
+    let queue_file = root.join("queue.txt");
+    let existing = fs::read_to_string(&queue_file).unwrap_or_default();
+    let mut lines: Vec<String> = existing.lines()
+        .filter(|line| line.trim_start().starts_with('#') || line.split('|').next().map(|name| !name.trim().eq_ignore_ascii_case(slug)).unwrap_or(true))
+        .map(|line| line.to_string())
+        .collect();
+    if !entry.trim().is_empty() && !lines.iter().any(|line| line.split('|').next().map(|name| name.trim().eq_ignore_ascii_case(slug)).unwrap_or(false)) {
+        lines.push(entry.trim().to_string());
+    }
+    let mut text = lines.join("\r\n");
+    if !text.ends_with("\r\n") { text.push_str("\r\n"); }
+    fs::write(&queue_file, text).map_err(|err| format!("Could not update kit queue.txt: {}", err))
+}
+
+fn setup_build_command(script_path: &Path, cwd: &Path, slug: &str, ref_text: &str, queue_path: &Path, extra_env: Option<(&str, &str)>) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(script_path);
+    cmd.env("LUNA_BUILD_ID", slug)
+        .env("LUNA_BUILD_REF", ref_text)
+        .env("LUNA_BUILD_QUEUE", queue_path)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .current_dir(cwd)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Some((key, value)) = extra_env {
+        cmd.env(key, value);
+    }
+    cmd
+}
+
+async fn monitor_setup_child(app: AppHandle, mut child: tokio::process::Child) -> (i32, String) {
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let log = Arc::new(Mutex::new(String::new()));
+    let mut tasks = Vec::new();
+    if let Some(out) = stdout {
+        let app_out = app.clone();
+        let log_out = log.clone();
+        tasks.push(tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            let mut reader = BufReader::new(out).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if let Ok(mut g) = log_out.lock() { g.push_str(&line); g.push('\n'); }
+                let _ = app_out.emit("run:log", json!({"stream":"stdout","line":line}));
+            }
+        }));
+    }
+    if let Some(err_out) = stderr {
+        let app_err = app.clone();
+        let log_err = log.clone();
+        tasks.push(tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            let mut reader = BufReader::new(err_out).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if let Ok(mut g) = log_err.lock() { g.push_str(&line); g.push('\n'); }
+                let _ = app_err.emit("run:log", json!({"stream":"stderr","line":line}));
+            }
+        }));
+    }
+    let status = child.wait().await;
+    let code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
+    for task in tasks { let _ = task.await; }
+    let text = log.lock().ok().map(|g| g.clone()).unwrap_or_default();
+    (code, text)
+}
+
 #[tauri::command]
-fn export_results_png() -> Value {
+async fn build_selected_build(app: AppHandle, state: State<'_, AppState>, slug: String) -> Result<Value, String> {
+    let slug = slug.trim().to_string();
+    if slug.is_empty() {
+        return Ok(json!({"ok": false, "message": "Select a build first."}));
+    }
+    if let Ok(active) = state.build_active.lock() {
+        if *active { return Ok(json!({"ok": false, "message": "A build is already running."})); }
+    }
+    if let Ok(pid) = state.job_pid.lock() {
+        if pid.is_some() { return Ok(json!({"ok": false, "message": "A benchmark run is active. Wait for it to finish before building."})); }
+    }
+    let st = read_state();
+    let idx = active_index(&st);
+    let project = st["projects"][idx].clone();
+    let queue = project.get("run_queue").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let item = queue.iter().find(|q| q.get("slug").and_then(|v| v.as_str()) == Some(slug.as_str())).cloned()
+        .unwrap_or_else(|| json!({"slug": slug}));
+    let cards = project_builds(&project);
+    let card = cards.iter().find(|c| c.get("slug").and_then(|v| v.as_str()) == Some(slug.as_str())).cloned().unwrap_or(Value::Null);
+    let name = item.get("name").and_then(|v| v.as_str())
+        .or_else(|| card.get("name").and_then(|v| v.as_str()))
+        .unwrap_or(&slug).to_string();
+    let revision = item.get("revision").and_then(|v| v.as_str())
+        .or_else(|| card.get("revision").and_then(|v| v.as_str()))
+        .unwrap_or("latest").to_string();
+    let source = build_source_for(&project, &item, &slug);
+    if let Some(reason) = unsafe_build_reason(&slug, &name, &source) {
+        return Ok(json!({"ok": false, "message": reason}));
+    }
+    let root = project_root(&project);
+    let work_dir = project.get("build_dir").and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty()).map(PathBuf::from).unwrap_or_else(|| root.clone());
+    let assets_root_opt = find_bundled_assets_root(&project);
+    let setup_path = root.join("scripts").join("setup.ps1");
+    if !setup_path.is_file() {
+        return Ok(json!({"ok": false, "message": format!("Standard kit setup.ps1 was not found in {}", root.display())}));
+    }
+    if let Some(assets) = assets_root_opt.as_ref() {
+        let src_zip = assets.join("activity-bench-kit.zip");
+        if src_zip.is_file() {
+            let dst_zip = app_data_dir().join("kits").join("activity-bench-kit.zip");
+            if let Err(err) = copy_if_changed(&src_zip, &dst_zip) {
+                return Ok(json!({"ok": false, "message": format!("Could not sync activity kit ZIP from bundled assets: {}", err)}));
+            }
+        }
+    }
+    if let Err(err) = update_activity_catalog(&root) {
+        return Ok(json!({"ok": false, "message": format!("Could not update activity kit catalog: {}", err)}));
+    }
+    if let Err(err) = repair_activity_kit_scripts(&root) {
+        return Ok(json!({"ok": false, "message": format!("Could not prepare activity kit scripts: {}", err)}));
+    }
+    let catalog_path = root.join("builds").join("catalog.txt");
+    let existing_catalog = fs::read_to_string(&catalog_path).unwrap_or_default();
+    let has_row = existing_catalog.lines().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.is_empty() && !trimmed.starts_with('#') && trimmed.split('|').next().map(|n| n.trim().eq_ignore_ascii_case(&slug)).unwrap_or(false)
+    });
+    if !has_row {
+        if source.trim().is_empty() {
+            return Ok(json!({"ok": false, "message": format!("No source URL is recorded for {}. Add it as a repository URL before building.", name)}));
+        }
+        if let Some(parent) = catalog_path.parent() { let _ = fs::create_dir_all(parent); }
+        let display = name.replace('|', " ").replace(['\r', '\n'], " ");
+        let mut updated = existing_catalog;
+        if !updated.is_empty() && !updated.ends_with('\n') { updated.push('\n'); }
+        updated.push_str(&format!("{}|{}|{}||{}|auto\n", slug, display, source.trim(), "NVIDIA, AMD"));
+        if let Err(err) = fs::write(&catalog_path, updated) {
+            return Ok(json!({"ok": false, "message": format!("Could not add build to kit catalog: {}", err)}));
+        }
+    }
+    let setup_source = match fs::read_to_string(&setup_path) {
+        Ok(text) => text,
+        Err(err) => return Ok(json!({"ok": false, "message": format!("Could not read setup.ps1: {}", err)})),
+    };
+    let victory_only = safeguard::activity_kit_is_victory_only(&setup_source);
+    let needs_larp = safeguard::activity_build_needs_larp(&work_dir, &slug, &source);
+    let mut effective_root = root.clone();
+    let mut stage_cleanup: Option<PathBuf> = None;
+    let mut effective_setup_source = setup_source.clone();
+    if victory_only && needs_larp {
+        if let Some(assets) = assets_root_opt.as_ref() {
+            let stage = std::env::temp_dir().join(format!("luna-multi-setup-{}", next_id()));
+            if let Err(err) = safeguard::stage_activity_build_setup(assets, &root, &stage) {
+                return Ok(json!({"ok": false, "message": format!("Could not stage multi-family setup for {}: {}", name, err)}));
+            }
+            let staged_setup = stage.join("scripts").join("setup.ps1");
+            match fs::read_to_string(&staged_setup) {
+                Ok(text) => { effective_setup_source = text; effective_root = stage.clone(); stage_cleanup = Some(stage); }
+                Err(err) => { let _ = fs::remove_dir_all(&stage); return Ok(json!({"ok": false, "message": format!("Could not read staged setup.ps1: {}", err)})); }
+            }
+        } else {
+            let _ = app.emit("run:log", json!({"stream":"stderr","line":"WARNING: victory-only kit needs larp setup, but bundled assets were not found; trying kit setup.ps1 directly."}));
+        }
+    }
+    let has_viper = effective_root.join("scripts").join("viper-link.ps1").is_file();
+    let effective_setup_source = match safeguard::studio_viper_build_setup(&effective_setup_source, has_viper) {
+        Ok(text) => text,
+        Err(err) => {
+            if let Some(stage) = &stage_cleanup { let _ = fs::remove_dir_all(stage); }
+            return Ok(json!({"ok": false, "message": err}));
+        }
+    };
+    let script_body = match port_setup_script(&effective_setup_source) {
+        Ok(text) => text,
+        Err(err) => {
+            if let Some(stage) = &stage_cleanup { let _ = fs::remove_dir_all(stage); }
+            return Ok(json!({"ok": false, "message": err}));
+        }
+    };
+    let source_dir = work_dir.join(format!("{}-src", slug));
+    if source_dir.is_dir() && !safeguard::source_has_rust_program(&source_dir) {
+        if let Err(err) = safeguard::restore_release_source(&work_dir, &slug, &source) {
+            let _ = app.emit("run:log", json!({"stream":"stderr","line": format!("Release source restore warning: {}", err)}));
+        }
+    }
+    let _ = safeguard::restore_shared_source_files(&work_dir, &slug);
+    let safe_slug: String = slug.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let script_path = effective_root.join("scripts").join(format!(".luna-build-{}.ps1", safe_slug));
+    if let Err(err) = fs::write(&script_path, script_body.as_bytes()) {
+        if let Some(stage) = &stage_cleanup { let _ = fs::remove_dir_all(stage); }
+        return Ok(json!({"ok": false, "message": format!("Could not write build helper script: {}", err)}));
+    }
+    let queue_path = std::env::temp_dir().join(format!("luna-build-{}-{}.queue", safe_slug, next_id()));
+    let _ = fs::remove_file(&queue_path);
+    let ref_text = if revision.is_empty() || revision.eq_ignore_ascii_case("latest") || revision.eq_ignore_ascii_case("HEAD") { String::new() } else { revision.clone() };
+    let setup_cwd = effective_root.join("scripts");
+    let mut cmd = setup_build_command(&script_path, &setup_cwd, &slug, &ref_text, &queue_path, None);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            let _ = fs::remove_file(&script_path);
+            if let Some(stage) = &stage_cleanup { let _ = fs::remove_dir_all(stage); }
+            return Ok(json!({"ok": false, "message": format!("Could not start setup.ps1: {}", err)}));
+        }
+    };
+    if let Ok(mut active) = state.build_active.lock() { *active = true; }
+    let build_active = state.build_active.clone();
+    let pid = child.id();
+    let app_task = app.clone();
+    let name_task = name.clone();
+    let slug_task = slug.clone();
+    let _ = app.emit("run:log", json!({"stream":"stdout","line": format!("Building {} with kit setup.ps1 (PID {:?})...", name, pid)}));
+    let _ = app.emit("run:status", json!({"state":"BUILDING","event":"BUILD_STARTED","slug":slug,"name":name}));
+    let source_task = source.clone();
+    let work_task = work_dir.clone();
+    let root_task = root.clone();
+    let cwd_task = setup_cwd.clone();
+    let script_path_task = script_path.clone();
+    let queue_path_task = queue_path.clone();
+    let ref_task = ref_text.clone();
+    let stage_task = stage_cleanup.clone();
+    tokio::spawn(async move {
+        let mut code;
+        let mut log_text;
+        let (c, text) = monitor_setup_child(app_task.clone(), child).await;
+        code = c;
+        log_text = text;
+        if code != 0 && safeguard::build_hit_masm_line_limit(&log_text) {
+            let _ = app_task.emit("run:log", json!({"stream":"stderr","line": format!("Build hit the MASM line limit (A1009); retrying {} with CARGO_FEATURE_PREFER_INTRINSICS=1...", name_task)}));
+            let _ = fs::remove_file(&queue_path_task);
+            let mut retry_cmd = setup_build_command(&script_path_task, &cwd_task, &slug_task, &ref_task, &queue_path_task, Some(("CARGO_FEATURE_PREFER_INTRINSICS", "1")));
+            match retry_cmd.spawn() {
+                Ok(retry_child) => {
+                    let (rc, rtext) = monitor_setup_child(app_task.clone(), retry_child).await;
+                    code = rc;
+                    log_text = rtext;
+                }
+                Err(err) => {
+                    let line = format!("Could not start MASM retry build: {}", err);
+                    log_text.push_str(&line);
+                    let _ = app_task.emit("run:log", json!({"stream":"stderr","line":line}));
+                }
+            }
+        }
+        let _ = fs::remove_file(&script_path_task);
+        let mut merged = false;
+        if code == 0 {
+            let runner_written = safeguard::write_activity_build_runner(&root_task, &work_task, &slug_task, &name_task, &source_task).unwrap_or(false);
+            let mut entry_opt: Option<String> = if runner_written { Some(safeguard::activity_runner_entry(&slug_task)) } else { None };
+            if entry_opt.is_none() {
+                if let Ok(queue_text) = fs::read_to_string(&queue_path_task) {
+                    if let Some(entry) = queue_text.lines().map(|l| l.trim()).find(|line| {
+                        !line.is_empty() && line.split('|').next().map(|n| n.trim().eq_ignore_ascii_case(&slug_task)).unwrap_or(false)
+                    }) {
+                        entry_opt = Some(entry.to_string());
+                    }
+                }
+            }
+            if let Some(entry) = entry_opt {
+                if write_build_queue_entry(&root_task, &slug_task, &entry).is_ok() { merged = true; }
+            }
+            if let Some(exe) = safeguard::find_build_info_exe(&work_task, &slug_task) {
+                let src_dir = work_task.join(format!("{}-src", slug_task));
+                if let Err(err) = safeguard::link_build_sidecars(&work_task, &slug_task, &src_dir, &exe) {
+                    let _ = app_task.emit("run:log", json!({"stream":"stderr","line": format!("Sidecar link warning: {}", err)}));
+                }
+                if let Err(err) = safeguard::ensure_agility_runtimes(&work_task, &src_dir, &exe) {
+                    let _ = app_task.emit("run:log", json!({"stream":"stderr","line": format!("Agility runtime warning: {}", err)}));
+                }
+            }
+            let _ = safeguard::restore_shared_source_files(&work_task, &slug_task);
+        }
+        let _ = fs::remove_file(&queue_path_task);
+        if let Some(stage) = stage_task { let _ = fs::remove_dir_all(stage); }
+        let ok = code == 0 && merged;
+        let message = if ok {
+            format!("Build completed: {}", name_task)
+        } else if code == 0 {
+            format!("Build finished, but setup did not produce a queue entry for {}.", slug_task)
+        } else {
+            format!("Build failed (exit {}): {}", code, name_task)
+        };
+        let _ = app_task.emit("run:log", json!({"stream": if ok { "stdout" } else { "stderr" }, "line": message}));
+        let _ = app_task.emit("run:status", json!({
+            "state":"BUILD_FINISHED","event":"BUILD_FINISHED","slug":slug_task,"name":name_task,
+            "ok":ok,"code":code,"detail":message
+        }));
+        if let Ok(mut active) = build_active.lock() { *active = false; }
+    });
+    Ok(json!({"ok": true, "message": format!("Building {} — watch Live Console for progress.", name)}))
+}
+
+/// Exports results_screen.png of the imported run at `path`, or of the newest import that has one without `path`.
+#[tauri::command]
+fn export_results_png(path: Option<String>) -> Value {
     let st = read_state();
     let project = active_project(&st);
-    let imports = project.get("imports").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let mut imports = project.get("imports").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let wanted = path.filter(|p| !p.trim().is_empty()).map(|p| result_run_id(Path::new(p.trim())));
+    if let Some(wanted) = &wanted {
+        imports.retain(|import| import.as_str().map(|s| result_run_id(Path::new(s)) == *wanted).unwrap_or(false));
+    }
     let mut found: Option<(String, Vec<u8>)> = None;
     for import in imports.iter().rev() {
         let Some(p) = import.as_str().map(PathBuf::from) else { continue; };
@@ -1987,7 +3539,12 @@ fn export_results_png() -> Value {
         if found.is_some() { break; }
     }
     let Some((stem, bytes)) = found else {
-        return json!({"ok": false, "message": "No results_screen.png found in imported result ZIPs."});
+        let message = if wanted.is_some() {
+            "The selected run has no results_screen.png to export."
+        } else {
+            "No results_screen.png found in imported result ZIPs."
+        };
+        return json!({"ok": false, "message": message});
     };
     let profile = std::env::var("USERPROFILE").ok().map(PathBuf::from);
     let mut out_dir = profile.as_ref().map(|p| p.join("Downloads")).filter(|p| p.is_dir())
@@ -2137,6 +3694,11 @@ pub fn run() {
             add_kit,
             remove_kit,
             open_folder,
+            open_build_folder,
+            open_elevated_logs_folder,
+            open_kit_zips_folder,
+            open_result_zip,
+            open_result_zip_folder,
             get_queue,
             reorder_queue,
             remove_queue_item,
@@ -2147,6 +3709,7 @@ pub fn run() {
             get_live_status,
             get_director_status,
             enqueue_build,
+            build_selected_build,
             export_results_png,
             set_background_image,
             clear_background_image,

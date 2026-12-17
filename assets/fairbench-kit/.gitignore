@@ -1,0 +1,7 @@
+# Local run artifacts (never commit generated benchmark data)
+out/
+logs/
+failed_runs/
+zips/
+cache/
+*.zip.tmp

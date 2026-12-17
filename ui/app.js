@@ -4,8 +4,8 @@
 
   const VIEWS = {
     benchmarks: { title: "Benchmarks", subtitle: "" },
-    queue: { title: "Queue", subtitle: "Ordered run queue" },
-    results: { title: "Results", subtitle: "Latest run summary and historical comparison" },
+    builds: { title: "Builds", subtitle: "Builds, sources and local executables" },
+    results: { title: "Results", subtitle: "Run summary, ranking and historical comparison" },
     gates: { title: "Gates & Logs", subtitle: "Gate checks and failed runs" },
     director: { title: "Director", subtitle: "fairbench_director timelines and Record Mode" },
     settings: { title: "Settings", subtitle: "Paths, defaults and appearance" },
@@ -16,9 +16,14 @@
   let selectedQueue = new Set();
   let selectedBuildSlug = null;
   let selectedPass = "All Passes";
+  let selectedRunId = null; // null follows the newest imported run that has data
+  let rankSort = { key: "avgFps", dir: "desc" };
+  let completedZip = "";
+  let renderedView = null;
   let settingsDraft = {};
   let toastTimer = null;
   let liveLogLines = [];
+  let benchNotice = "";
   let tauriEventsWired = false;
 
   function pushLiveLog(text) {
@@ -48,7 +53,14 @@
         const payload = event.payload || {};
         pushLiveLog("[run:status] " + JSON.stringify(payload));
         pollLive();
-        if (payload.state === "FINISHED") setTimeout(() => refreshState(), 250);
+        if (payload.state === "ELEVATED_HANDOFF") {
+          const liveState = $("#liveState");
+          if (liveState) liveState.textContent = "ELEVATED_HANDOFF";
+          toast(payload.message || "Elevated window opened; waiting for the elevated run.");
+        }
+        if (["FINISHED", "ELEVATED_HANDOFF", "BUILD_FINISHED"].includes(payload.state)) {
+          setTimeout(() => refreshState(), 250);
+        }
       });
       ev.listen("run:telemetry", (event) => {
         const payload = event.payload || {};
@@ -56,12 +68,21 @@
         if (fpsEl && payload.fps) fpsEl.textContent = `Live FPS: ${payload.fps}`;
         const vramEl = $("#liveVram");
         if (vramEl && payload.vram) vramEl.textContent = `VRAM: ${payload.vram}`;
+        const frameEl = $("#liveFrametime");
+        if (frameEl && payload.frametime) frameEl.textContent = `Frame: ${payload.frametime}`;
+        const drawsEl = $("#liveDraws");
+        if (drawsEl && payload.draws) drawsEl.textContent = `Draws: ${payload.draws}`;
+        const passEl = $("#livePass");
+        if (passEl && payload.scene) {
+          passEl.textContent = `Scene: ${payload.scene}${payload.retry ? ` (${payload.retry})` : ""}`;
+        }
       });
       ev.listen("run:completed", async (event) => {
         const payload = event.payload || {};
         pushLiveLog("[run:completed] " + JSON.stringify(payload));
         await refreshState();
         if (payload.ok) {
+          if (payload.zip) showRunCard(payload.zip);
           toast("Run completed: results updated");
         } else if (payload.cancelled) {
           toast("Run cancelled: failed run logged");
@@ -137,11 +158,9 @@
     return {
       get_state: async () => await tauriInvoke("load_project_state"),
       set_test_kit: async (label) => await tauriInvoke("save_project_settings", { payload: { test_kit: label } }),
-      set_profile: async (profile) => await tauriInvoke("save_project_settings", { payload: { profile: profile } }),
-      open_build_folder: async (slug) => {
-        const card = (state?.builds || []).find((b) => b.slug === slug);
-        return await tauriInvoke("open_folder", { path: card?.folder || "" });
-      },
+      open_build_folder: async (slug) => await tauriInvoke("open_build_folder", { slug }),
+      open_elevated_logs_folder: async () => await tauriInvoke("open_elevated_logs_folder"),
+      open_kit_zips_folder: async () => await tauriInvoke("open_kit_zips_folder"),
       open_kit_folder: async () => await tauriInvoke("open_folder", {
         path: state?.settings?.kitRoot || state?.project?.root || "",
       }),
@@ -181,6 +200,13 @@
       },
       add_builds: async (text) => await tauriInvoke("add_builds_batch", { text }),
       enqueue_build: async (slug) => await tauriInvoke("enqueue_build", { slug }),
+      build_build: async (slug) => {
+        const res = await tauriInvoke("build_selected_build", { slug });
+        if (res && res.ok) {
+          try { res.state = await tauriInvoke("load_project_state"); } catch (_) {}
+        }
+        return res;
+      },
       import_local_build: async (folder = false) => {
         const path = window.prompt(folder ? "Local build folder path" : "Local .exe path", "");
         if (!path) return { ok: false, message: "No path entered." };
@@ -229,7 +255,9 @@
       },
       abort_run: async () => await tauriInvoke("abort_active_run"),
       live_status: async () => await tauriInvoke("get_live_status"),
-      export_results_png: async () => await tauriInvoke("export_results_png"),
+      export_results_png: async (path = "") => await tauriInvoke("export_results_png", { path: path || null }),
+      open_result_zip: async (path) => await tauriInvoke("open_result_zip", { path }),
+      open_result_zip_folder: async (path) => await tauriInvoke("open_result_zip_folder", { path }),
       set_background_image: async (path) => await tauriInvoke("set_background_image", { path }),
       clear_background_image: async () => await tauriInvoke("clear_background_image"),
       open_themes_folder: async () => await tauriInvoke("open_themes_folder"),
@@ -303,7 +331,13 @@
     try {
       const result = await bridge[method](...args);
       if (result && result.ok === false) {
-        toast(result.message || "Action failed");
+        const message = result.message || "Action failed";
+        toast(message);
+        if (current === "benchmarks") {
+          benchNotice = message;
+          const notice = $("#benchInlineNotice");
+          if (notice) { notice.textContent = message; notice.classList.remove("hidden"); }
+        }
         return result;
       }
       if (result && result.state) {
@@ -351,39 +385,33 @@
   }
 
   // ------------------------------------------------------------------ views
+  const buildHasExe = (card) => Boolean(
+    card && card.status !== "NOT_BUILT" && card.installed !== false &&
+    card.path && card.path !== "not built yet" && card.path !== "not installed");
+
+  function buildStatusFor(card) {
+    if (card && card.blocked) return "Blocked · unsafe";
+    if (!buildHasExe(card)) return card.queued ? "Queued" : "Not Built";
+    if (card.local) return "Local";
+    if (card.statusClass === "installed" || card.installed) return "Installed";
+    return card.queued ? "Queued" : "Not Built";
+  }
+
+  function buildDotClassFor(card) {
+    const st = buildStatusFor(card);
+    return st === "Blocked · unsafe" ? "blocked" : st === "Installed" ? "installed" : st === "Local" ? "local" : st === "Queued" ? "queued" : "missing";
+  }
+
+  function showBenchNotice(message) {
+    benchNotice = message || "";
+    const el = $("#benchInlineNotice");
+    if (el) {
+      el.textContent = benchNotice;
+      el.classList.toggle("hidden", !benchNotice);
+    }
+  }
+
   function renderBenchmarks() {
-    const p = state.project;
-    const b = state.builds || [];
-    const hasExe = (card) => Boolean(
-      card.status !== "NOT_BUILT" && card.installed !== false &&
-      card.path && card.path !== "not built yet" && card.path !== "not installed");
-    const statusFor = (card) => {
-      if (!hasExe(card)) return card.queued ? "Queued" : "Not Built";
-      if (card.local) return "Local";
-      if (card.statusClass === "installed" || card.installed) return "Installed";
-      return card.queued ? "Queued" : "Not Built";
-    };
-    const dotClassFor = (card) => {
-      const st = statusFor(card);
-      return st === "Installed" ? "installed" : st === "Local" ? "local" : st === "Queued" ? "queued" : "missing";
-    };
-    const rows = b.length ? b.map((card) => {
-      const status = statusFor(card);
-      const canRun = hasExe(card);
-      return `<tr class="build-row ${selectedBuildSlug === card.slug ? "selected" : ""}" data-build-row="${esc(card.slug)}">
-        <td class="build-name-cell">${esc(card.name)}</td>
-        <td><span class="ref-pill mono">${esc(card.revision)}</span></td>
-        <td class="path-cell"><span class="mono path-text" title="${esc(card.path)}">${esc(card.path)}</span></td>
-        <td><span class="status-dot ${dotClassFor(card)}"></span><span class="status-label">${esc(status)}</span></td>
-        <td class="row-actions">
-          ${canRun ? `<button class="btn btn-sm row-run" data-build-run="${esc(card.slug)}">Run</button>` : ""}
-          ${!card.queued && canRun ? `<button class="btn btn-sm row-action" data-build-queue="${esc(card.slug)}">Queue</button>` : ""}
-          <button class="icon-btn" data-build-open="${esc(card.slug)}" title="Open Folder" aria-label="Open Folder">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6Zm2 3v9h14V9H5Z"/></svg>
-          </button>
-        </td>
-      </tr>`;
-    }).join("") : `<tr><td colspan="5" class="empty-state">No builds yet. Use + Add Build or Import Local.</td></tr>`;
     const results = state.results || {};
     const history = results.history || [];
     const last = history.length ? history[history.length - 1] : null;
@@ -401,38 +429,19 @@
     }).join("");
     const consoleText = liveLogLines.length ? liveLogLines.join("\n") : "Runner output will stream here.";
     return `<div class="view benchmarks-view">
-      <div class="glass-card toolbar">
-        <div class="tool profile">
-          <label class="field-label">Profile</label>
-          ${selectHtml("benchProfile", p.profiles || ["Series S", "Series X"], p.profile)}
-        </div>
-        <div class="toolbar-actions">
-          <button class="btn btn-primary" id="runSelectedBuild">Run Selected</button>
-          <button class="btn btn-danger" id="abortRun">Abort</button>
-          <button class="btn" id="openAddBuild">+ Add Build</button>
-          <button class="btn" id="importLocalBuild">Import Local</button>
-        </div>
-      </div>
+      <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${esc(benchNotice)}</div>
       <div class="glass-card status-strip" id="statusStrip">
         <div class="strip-title">LIVE RUN STATUS</div>
         <span class="state" id="liveState">IDLE</span>
-        <span class="pass" id="livePass">pass0_prologue -> pass3_city</span>
+        <span class="pass" id="livePass">Scene: -</span>
         <span class="metric" id="liveElapsed">Elapsed: 0.0s</span>
         <span class="metric" id="liveFps">Live FPS: -</span>
         <span class="metric" id="liveVram">VRAM: -</span>
+        <span class="metric" id="liveFrametime">Frame: -</span>
+        <span class="metric" id="liveDraws">Draws: -</span>
       </div>
       <div class="bench-split">
-        <section class="bench-main">
-          <div class="glass-card builds-card">
-            <div class="builds-head"><h2>Builds</h2><span class="build-count">${b.length}</span></div>
-            <div class="table-wrap build-table-wrap">
-              <table class="build-table">
-                <thead><tr><th>Name</th><th>Ref</th><th>Path</th><th>Status</th><th></th></tr></thead>
-                <tbody>${rows}</tbody>
-              </table>
-            </div>
-          </div>
-        </section>
+        <section class="bench-main">${renderQueueCard()}</section>
         <aside class="bench-side">
           <div class="glass-card recent-card">
             <div class="recent-head"><h2>Recent Run</h2><button class="link-btn" id="viewResultsLink">View Results</button></div>
@@ -443,7 +452,7 @@
             <div class="gate-dots">${gateDots}</div>
           </div>
           <div class="glass-card console-card">
-            <div class="console-head"><h2>Live Console</h2><span class="console-sub">run:log</span></div>
+            <div class="console-head"><h2>Live Console</h2><div class="console-head-actions"><span class="console-sub">run:log</span><button class="btn btn-sm console-logs-btn" id="openLiveLogsFolder" title="Open %TEMP%\\LunaBench">Open Logs Folder</button></div></div>
             <pre class="live-console" id="liveConsole">${esc(consoleText)}</pre>
           </div>
         </aside>
@@ -452,8 +461,64 @@
   }
 
   function wireBenchmarks() {
-    const profile = $("#benchProfile");
-    if (profile) profile.onchange = () => call("set_profile", profile.value);
+    wireQueue();
+    const abort = $("#abortRun");
+    if (abort) abort.onclick = () => { pushLiveLog("Abort requested"); call("abort_run"); };
+    const viewResults = $("#viewResultsLink");
+    if (viewResults) viewResults.onclick = () => { selectedRunId = null; current = "results"; updateNav(); updateTopbar(); renderView(); };
+    const liveLogs = $("#openLiveLogsFolder");
+    if (liveLogs) liveLogs.onclick = () => call("open_elevated_logs_folder");
+    const consoleEl = $("#liveConsole");
+    if (consoleEl) consoleEl.scrollTop = consoleEl.scrollHeight;
+  }
+
+  function renderBuilds() {
+    const b = state.builds || [];
+    const rows = b.length ? b.map((card) => {
+      const status = buildStatusFor(card);
+      const blocked = Boolean(card.blocked);
+      const blockedTip = blocked ? `Why blocked: ${card.unsafeReason || "unsafe build"}` : "";
+      const canRun = !blocked && buildHasExe(card);
+      return `<tr class="build-row ${blocked ? "blocked-row" : ""} ${selectedBuildSlug === card.slug ? "selected" : ""}" data-build-row="${esc(card.slug)}">
+        <td class="build-name-cell">${esc(card.name)}</td>
+        <td><span class="ref-pill mono">${esc(card.revision)}</span></td>
+        <td class="path-cell"><span class="mono path-text" title="${esc(card.path)}">${esc(card.path)}</span></td>
+        <td><span class="status-dot ${buildDotClassFor(card)}"></span><span class="status-label"${blocked ? ` title="${esc(blockedTip)}"` : ""}>${esc(status)}</span></td>
+        <td class="row-actions">
+          ${blocked
+            ? `<button class="btn btn-sm row-build" disabled title="${esc(blockedTip)}">Build</button><button class="btn btn-sm row-run" disabled title="${esc(blockedTip)}">Run</button><button class="btn btn-sm row-action" disabled title="${esc(blockedTip)}">Queue</button>`
+            : `${!canRun ? `<button class="btn btn-sm row-build" data-build-build="${esc(card.slug)}">Build</button>` : ""}
+          ${canRun ? `<button class="btn btn-sm row-run" data-build-run="${esc(card.slug)}">Run</button>` : ""}
+          ${!card.queued && canRun ? `<button class="btn btn-sm row-action" data-build-queue="${esc(card.slug)}">Queue</button>` : ""}`}
+          <button class="icon-btn" data-build-open="${esc(card.slug)}" ${card.folder ? `title="Open Folder: ${esc(card.folder)}" aria-label="Open Folder"` : `disabled title="Build folder not created yet" aria-label="Build folder not created yet" aria-disabled="true"`}>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6Zm2 3v9h14V9H5Z"/></svg>
+          </button>
+        </td>
+      </tr>`;
+    }).join("") : `<tr><td colspan="5" class="empty-state">No builds yet. Use + Add Build or Import Local.</td></tr>`;
+    return `<div class="view builds-view">
+      <div class="glass-card toolbar">
+        <div class="toolbar-actions">
+          <button class="btn" id="openAddBuild">+ Add Build</button>
+          <button class="btn" id="importLocalBuild">Import Local</button>
+        </div>
+      </div>
+      <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${esc(benchNotice)}</div>
+      <section class="bench-main">
+        <div class="glass-card builds-card">
+          <div class="builds-head"><h2>Builds</h2><span class="build-count">${b.length}</span></div>
+          <div class="table-wrap build-table-wrap">
+            <table class="build-table">
+              <thead><tr><th>Name</th><th>Ref</th><th>Path</th><th>Status</th><th></th></tr></thead>
+              <tbody>${rows}</tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </div>`;
+  }
+
+  function wireBuilds() {
     const add = $("#openAddBuild");
     if (add) add.onclick = openModal;
     const imp = $("#importLocalBuild");
@@ -470,56 +535,77 @@
     const run = $("#runSelectedBuild");
     if (run) run.onclick = () => {
       if (!selectedBuildSlug) {
+        showBenchNotice("Select a build row first.");
         toast("Select a build row first");
         return;
       }
+      const selectedCard = (state.builds || []).find((b) => b.slug === selectedBuildSlug);
+      if (selectedCard && selectedCard.blocked) {
+        const msg = selectedCard.unsafeReason || "This build is blocked as unsafe.";
+        showBenchNotice(msg);
+        toast(msg);
+        return;
+      }
+      if (!buildHasExe(selectedCard)) {
+        const name = selectedCard?.name || selectedBuildSlug;
+        const msg = `Build '${name}' is not built yet. Click Build first.`;
+        showBenchNotice(msg);
+        toast(msg);
+        pushLiveLog(msg);
+        return;
+      }
+      showBenchNotice("");
       pushLiveLog(`Starting selected build: ${selectedBuildSlug}`);
       call("run_selected_build", selectedBuildSlug);
     };
-    const abort = $("#abortRun");
-    if (abort) abort.onclick = () => { pushLiveLog("Abort requested"); call("abort_run"); };
-    const viewResults = $("#viewResultsLink");
-    if (viewResults) viewResults.onclick = () => { current = "results"; updateNav(); updateTopbar(); renderView(); };
-    $$("[data-build-open]", $("#viewRoot")).forEach((btn) => btn.onclick = () => call("open_build_folder", btn.dataset.buildOpen));
-    $$("[data-build-run]", $("#viewRoot")).forEach((btn) => btn.onclick = () => {
+    $$("[data-build-open]", $("#viewRoot")).forEach((btn) => {
+      if (btn.disabled) return;
+      btn.onclick = () => call("open_build_folder", btn.dataset.buildOpen);
+    });
+    $$("[data-build-build]", $("#viewRoot")).forEach((btn) => { if (btn.disabled) return; btn.onclick = () => {
+      selectedBuildSlug = btn.dataset.buildBuild;
+      showBenchNotice("");
+      pushLiveLog(`Building build: ${btn.dataset.buildBuild}`);
+      call("build_build", btn.dataset.buildBuild);
+    }; });
+    $$("[data-build-run]", $("#viewRoot")).forEach((btn) => { if (btn.disabled) return; btn.onclick = () => {
       selectedBuildSlug = btn.dataset.buildRun;
+      showBenchNotice("");
       pushLiveLog(`Run build: ${btn.dataset.buildRun}`);
       call("run_build", btn.dataset.buildRun);
-    });
-    $$("[data-build-queue]", $("#viewRoot")).forEach((btn) => btn.onclick = () => call("enqueue_build", btn.dataset.buildQueue));
+    }; });
+    $$("[data-build-queue]", $("#viewRoot")).forEach((btn) => { if (btn.disabled) return; btn.onclick = () => call("enqueue_build", btn.dataset.buildQueue); });
     const consoleEl = $("#liveConsole");
     if (consoleEl) consoleEl.scrollTop = consoleEl.scrollHeight;
   }
 
-  function renderQueue() {
+  function renderQueueCard() {
     const rows = state.queue || [];
     const body = rows.length ? rows.map((row) => `
       <tr data-queue-id="${esc(row.id)}" class="${selectedQueue.has(row.id) ? "selected" : ""}">
         <td><strong>${esc(row.name)}</strong><div class="build-meta">${esc(row.slug)}</div></td>
         <td class="mono">${esc(row.revision)}</td>
-        <td>${esc(row.profile)}</td>
         <td>${esc(row.testKit)}</td>
-        <td>${pill(row.status)}</td>
-      </tr>`).join("") : `<tr><td colspan="5" class="empty-state">Queue is empty. Add builds from Benchmarks.</td></tr>`;
-    return `<div class="view">
-      <div class="glass-card">
-        <h2 class="card-title">Run Queue</h2>
-        <p class="card-sub">Select rows to reorder, pause, remove or run.</p>
-        <div class="table-wrap"><table>
-          <thead><tr><th>Build</th><th>Commit/Tag</th><th>Profile</th><th>Test Kit</th><th>Status</th></tr></thead>
-          <tbody>${body}</tbody>
-        </table></div>
-        <div class="queue-toolbar">
-          <div class="toolbar-group">
-            <button class="btn btn-sm" data-queue-action="up">Up</button>
-            <button class="btn btn-sm" data-queue-action="down">Down</button>
-            <button class="btn btn-sm" data-queue-action="pause">Pause / Resume</button>
-            <button class="btn btn-sm btn-danger" data-queue-action="remove">Remove</button>
-          </div>
-          <div class="toolbar-group">
-            <button class="btn btn-sm" data-queue-action="run_selected">Run Selected</button>
-            <button class="btn btn-sm btn-primary" data-queue-action="run_queue">Run Queue</button>
-          </div>
+        <td><div>${pill(row.status)}</div>${row.lastResult ? `<div class="build-meta queue-last-result">${esc(row.lastResult)}</div>` : ""}</td>
+      </tr>`).join("") : `<tr><td colspan="4" class="empty-state">Queue is empty. Add builds from Builds.</td></tr>`;
+    return `<div class="glass-card queue-card">
+      <h2 class="card-title">Run Queue</h2>
+      <p class="card-sub">Select rows to reorder, pause, remove or run.</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Build</th><th>Commit/Tag</th><th>Test Kit</th><th>Status</th></tr></thead>
+        <tbody>${body}</tbody>
+      </table></div>
+      <div class="queue-toolbar">
+        <div class="toolbar-group">
+          <button class="btn btn-sm" data-queue-action="up">Up</button>
+          <button class="btn btn-sm" data-queue-action="down">Down</button>
+          <button class="btn btn-sm" data-queue-action="pause">Pause / Resume</button>
+          <button class="btn btn-sm btn-danger" data-queue-action="remove">Remove</button>
+        </div>
+        <div class="toolbar-group">
+          <button class="btn btn-sm" data-queue-action="run_selected">Run Selected</button>
+          <button class="btn btn-sm btn-primary" data-queue-action="run_queue">Run Queue</button>
+          <button class="btn btn-sm btn-danger" id="abortRun">Abort</button>
         </div>
       </div>
     </div>`;
@@ -552,11 +638,268 @@
       `<div class="kv"><span class="k">${esc(k)}</span><span class="v">${esc(v ?? "-")}</span></div>`).join("");
   }
 
+  function kvSection(title, obj) {
+    if (!Object.keys(obj || {}).length) return "";
+    return `<div class="sub-heading">${esc(title)}</div>
+            <div class="kv-list">${kvRows(obj)}</div>`;
+  }
+
+  // ------------------------------------------------- results: runs, ranking, ZIP actions
+  const NO_ZIP = "No ZIP found";
+  const DOT = " \u00b7 ";
+  const FOLDER_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6Zm2 3v9h14V9H5Z"/></svg>`;
+  // first: direction a column starts with, so the best value (or the newest run) comes first.
+  const RANK_COLUMNS = {
+    avgFps: { label: "Avg FPS", first: "desc", hint: "Average FPS. Higher is better." },
+    low1Fps: { label: "1% Low", first: "desc", hint: "1% Low FPS. Higher is better." },
+    low01Fps: { label: "0.1% Low", first: "desc", hint: "0.1% Low FPS. Higher is better." },
+    frameTimeMs: { label: "Frame Time (ms)", first: "asc", hint: "P99 frame time. Lower is better. ~ marks a value derived from the 1% Low." },
+    date: { label: "Date", first: "desc", hint: "Date of the run." },
+  };
+
+  const toNum = (value) => {
+    if (value === null || value === undefined || value === "") return null;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  };
+  const oneDecimal = (value) => {
+    const n = toNum(value);
+    return n === null ? "-" : n.toFixed(1);
+  };
+  const signedDecimal = (value) => {
+    const text = Math.abs(value).toFixed(1);
+    return text === "0.0" ? text : `${value < 0 ? "-" : "+"}${text}`;
+  };
+  // Windows paths from fs::canonicalize start with \\?\ and imports can use either slash.
+  const cleanPath = (path) => String(path ?? "").replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "");
+  const pathKey = (path) => cleanPath(path).replace(/\//g, "\\").toLowerCase();
+  const fileName = (path) => String(path ?? "").split(/[\\/]/).pop();
+
+  // The Rust backend sends every imported run. The pywebview backend sends only its latest results screen.
+  function resultRuns() {
+    const data = (state && state.results) || {};
+    if (Array.isArray(data.runs)) return data.runs;
+    const screen = data.screen || {};
+    if (!Object.keys(screen).length) return [];
+    const res = screen.results || {};
+    return [{
+      id: "latest",
+      label: data.screenLabel || data.latestLabel || screen.runId || "Latest run",
+      build: (screen.systemSpecification || {})["Build Commit & Tag"] || "",
+      kit: "FairBench Kit",
+      profile: (screen.settings || {})["Preset Name"] || "",
+      date: screen.generatedUtc || "",
+      zip_path: "",
+      status: "Recorded",
+      hasScreen: true,
+      hasPng: true,
+      avgFps: res["Average FPS"],
+      low1Fps: res["1% Low FPS"],
+      low01Fps: res["0.1% Low FPS"],
+      screen,
+    }];
+  }
+
+  const runHasData = (run) => Boolean(run && (run.hasScreen || run.hasSummary));
+
+  function runTime(run) {
+    const stored = Date.parse(run.date || "");
+    return Number.isFinite(stored) ? stored : toNum(run.timestamp);
+  }
+
+  function runDateText(run) {
+    const time = runTime(run);
+    if (time === null) return "";
+    const d = new Date(time);
+    const two = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
+  }
+
+  function runRefText(run) {
+    if (run.version && run.commit) return `${run.version} (${run.commit})`;
+    return run.version || run.commit || "";
+  }
+
+  function runOptionLabel(run) {
+    const name = [run.build || run.label || "Run", runRefText(run)].filter(Boolean).join(" ");
+    const fps = toNum(run.avgFps) !== null ? `${oneDecimal(run.avgFps)} FPS avg` : runHasData(run) ? "no FPS data" : run.status;
+    return [name, run.profile, runDateText(run), fps].filter(Boolean).join(DOT);
+  }
+
+  const runStatusClass = (run) => (runHasData(run) ? badgeClass(run.status) : "hold");
+
+  // Newest first by run time. Runs without a time go last, the most recently imported one first.
+  function newestFirst(runs) {
+    return runs.map((run, index) => ({ run, index, time: runTime(run) ?? -Infinity }))
+      .sort((a, b) => (a.time === b.time ? b.index - a.index : b.time - a.time))
+      .map((entry) => entry.run);
+  }
+
+  function defaultRun(runs) {
+    const ordered = newestFirst(runs);
+    return ordered.find(runHasData) || ordered[0] || null;
+  }
+
+  function selectedRun(runs) {
+    return runs.find((run) => run.id === selectedRunId) || defaultRun(runs);
+  }
+
+  function runByZip(zip) {
+    const key = pathKey(zip);
+    return key ? resultRuns().find((run) => pathKey(run.zip_path) === key) : undefined;
+  }
+
+  function zipButtonAttrs(run, action) {
+    return run.zip_path ? `title="${esc(`${action}: ${run.zip_path}`)}"` : `disabled title="${NO_ZIP}"`;
+  }
+
+  async function openResultZip(path, selectInFolder) {
+    if (!path) {
+      if (selectInFolder) {
+        const result = await call("open_kit_zips_folder");
+        if (result && result.ok) toast("Opened active kit zips folder");
+        return;
+      }
+      toast(NO_ZIP);
+      return;
+    }
+    const method = selectInFolder ? "open_result_zip_folder" : "open_result_zip";
+    const bridge = api();
+    if (bridge && typeof bridge[method] !== "function" && typeof bridge.open_path === "function") {
+      await call("open_path", cleanPath(path)); // pywebview: opens the folder that holds the file
+      return;
+    }
+    const result = await call(method, path);
+    if (!result) return;
+    if (result.ok) toast(`${selectInFolder ? "Opened folder of" : "Opened"} ${fileName(path)}`);
+    else await refreshState(); // the ZIP is gone: reload so its buttons turn off
+  }
+
+  function rerenderResults(focusSelector) {
+    renderView();
+    const el = focusSelector ? $(focusSelector, $("#viewRoot")) : null;
+    if (el) el.focus({ preventScroll: true });
+  }
+
+  function selectRun(id, focusSelector) {
+    selectedRunId = id;
+    rerenderResults(focusSelector);
+  }
+
+  function showRunCard(zip) {
+    const card = $("#runCard");
+    if (!card) return;
+    completedZip = String(zip);
+    const run = runByZip(completedZip);
+    $("#runCardRun").textContent = run ? runOptionLabel(run) : "";
+    const file = $("#runCardFile");
+    file.textContent = fileName(completedZip);
+    file.title = cleanPath(completedZip);
+    card.classList.remove("hidden");
+  }
+
+  async function viewCompletedRun() {
+    await refreshState();
+    const run = runByZip(completedZip);
+    selectedRunId = run ? run.id : null;
+    current = "results";
+    renderAll();
+    const root = $("#viewRoot");
+    if (root) root.scrollTop = 0;
+  }
+
+  // Rank and delta always use Avg FPS, whatever column the table is sorted by.
+  function rankRuns(runs) {
+    const rated = runs.filter((run) => toNum(run.avgFps) !== null).sort((a, b) =>
+      toNum(b.avgFps) - toNum(a.avgFps)
+      || (toNum(b.low1Fps) ?? 0) - (toNum(a.low1Fps) ?? 0)
+      || (runTime(b) ?? 0) - (runTime(a) ?? 0));
+    return { top: rated[0] || null, ranks: new Map(rated.map((run, index) => [run.id, index + 1])) };
+  }
+
+  // Runs without a value for the sorted column stay at the bottom in both directions.
+  function sortRuns(runs, ranks) {
+    const { key, dir } = rankSort;
+    const sign = dir === "asc" ? 1 : -1;
+    const rankOf = (run) => ranks.get(run.id) ?? runs.length + 1;
+    return runs.map((run, index) => ({ run, index, value: key === "date" ? runTime(run) : toNum(run[key]) }))
+      .sort((a, b) => {
+        if ((a.value === null) !== (b.value === null)) return a.value === null ? 1 : -1;
+        const order = a.value === null ? 0 : sign * (a.value - b.value);
+        return order || rankOf(a.run) - rankOf(b.run) || b.index - a.index;
+      })
+      .map((entry) => entry.run);
+  }
+
+  function rankDelta(run, top) {
+    const avg = toNum(run.avgFps);
+    const best = top ? toNum(top.avgFps) : null;
+    if (avg === null || best === null) return "-";
+    if (run.id === top.id) return `<span class="rank-base">Baseline</span>`;
+    const percent = best > 0 ? `${signedDecimal(((avg - best) / best) * 100)}%` : "-";
+    return `${percent}<div class="rank-sub">${signedDecimal(avg - best)} FPS</div>`;
+  }
+
+  function renderRunBar(runs, run) {
+    const options = newestFirst(runs).map((item) => ({ value: item.id, label: runOptionLabel(item) }));
+    const exportAttrs = run.hasPng ? `title="Export the results screen of this run"` : `disabled title="This run has no results_screen.png"`;
+    return `<div class="glass-card results-bar">
+        <div class="run-picker">
+          <label class="field-label" for="resultsRunSelect">Imported runs (${runs.length})</label>
+          ${selectHtml("resultsRunSelect", options, run.id)}
+        </div>
+        <div class="results-actions">
+          <button class="btn" data-run-zip="${esc(run.id)}" ${zipButtonAttrs(run, "Open ZIP")}>Open ZIP</button>
+          <button class="btn" data-run-folder="${esc(run.id)}" ${run.zip_path ? `title="${esc(`Show in folder: ${run.zip_path}`)}"` : `title="Open active kit zips folder"`}>Open Results Folder</button>
+          <button class="btn btn-primary" id="exportResultsPng" ${exportAttrs}>Export PNG</button>
+        </div>
+      </div>`;
+  }
+
+  function renderRanking(runs, selected) {
+    const { top, ranks } = rankRuns(runs);
+    const sortHead = (key, prefix = "") => {
+      const col = RANK_COLUMNS[key];
+      const active = rankSort.key === key;
+      const ascending = active && rankSort.dir === "asc";
+      const aria = active ? ` aria-sort="${ascending ? "ascending" : "descending"}"` : "";
+      return `<th class="${key === "date" ? "" : "num"}"${aria}>${prefix}<button class="sort-btn" data-rank-sort="${key}" title="${esc(`${col.hint} Click to sort.`)}">${esc(col.label)}<span class="sort-arrow" aria-hidden="true">${ascending ? "&#9650;" : "&#9660;"}</span></button></th>`;
+    };
+    const rows = sortRuns(runs, ranks).map((run) => {
+      const rank = ranks.get(run.id);
+      const frameTime = toNum(run.frameTimeMs) === null ? "-" : `${run.frameTimeDerived ? "~" : ""}${oneDecimal(run.frameTimeMs)}`;
+      return `<tr class="rank-row ${run.id === selected.id ? "selected" : ""}" data-run-row="${esc(run.id)}">
+              <td class="rank-no mono ${rank === 1 ? "first" : ""}">${rank ? `#${rank}` : "-"}</td>
+              <td class="rank-build" title="${esc(run.label)}"><strong>${esc(run.build || run.label)}</strong><div class="rank-sub mono">${esc(runRefText(run) || run.label)}</div></td>
+              <td>${esc(run.profile || "-")}<div class="rank-sub">${esc(run.kit || "")}</div></td>
+              <td class="num mono rank-avg">${esc(oneDecimal(run.avgFps))}</td>
+              <td class="num mono">${esc(oneDecimal(run.low1Fps))}</td>
+              <td class="num mono">${esc(oneDecimal(run.low01Fps))}</td>
+              <td class="num mono">${esc(frameTime)}</td>
+              <td class="num mono">${rankDelta(run, top)}</td>
+              <td>${pill(run.status || "-", runStatusClass(run))}<div class="rank-sub mono">${esc(runDateText(run) || "no date")}</div></td>
+              <td class="row-actions" data-run-actions>
+                <button class="btn btn-sm" data-run-zip="${esc(run.id)}" ${zipButtonAttrs(run, "Open ZIP")}>Open ZIP</button>
+                <button class="icon-btn" data-run-folder="${esc(run.id)}" aria-label="Show ZIP in folder" ${zipButtonAttrs(run, "Show in folder")}>${FOLDER_ICON}</button>
+              </td>
+            </tr>`;
+    }).join("");
+    return `<div class="glass-card rank-card" id="rankingCard">
+        <h2 class="card-title">Comparison / Ranking</h2>
+        <p class="card-sub">Ranked by Avg FPS. Delta is the Avg FPS difference from run #1. Click a row to load that run above.</p>
+        <div class="table-wrap rank-wrap"><table class="rank-table">
+          <thead><tr><th>Rank</th><th>Build / Commit</th><th>Preset</th>${sortHead("avgFps")}${sortHead("low1Fps")}${sortHead("low01Fps")}${sortHead("frameTimeMs")}<th class="num" title="Avg FPS difference from run #1">Delta vs #1</th>${sortHead("date", "Status / ")}<th></th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table></div>
+      </div>`;
+  }
+
   function renderResults() {
     const data = state.results || {};
-    const screen = data.screen || {};
     const history = data.history || [];
-    if (!screen || !Object.keys(screen).length) {
+    const runs = resultRuns();
+    const run = selectedRun(runs);
+    if (!run) {
       return `<div class="view">
         <div class="glass-card">
           <h2 class="card-title">Results</h2>
@@ -571,11 +914,51 @@
         </div>
       </div>`;
     }
+    const newest = newestFirst(runs)[0];
+    const staleNotice = newest.zip_path && !runHasData(newest) && run.id !== newest.id && run.id !== selectedRunId
+      ? `Newest imported run (${newest.label}) has no FairBench results screen; showing ${run.label}.`
+      : "";
+    return `<div class="view">
+      ${renderRunBar(runs, run)}
+      ${staleNotice ? `<div class="glass-card inline-notice" role="status">${esc(staleNotice)}</div>` : ""}
+      ${renderRunDetail(run, run.id === defaultRun(runs).id)}
+      ${renderRanking(runs, run)}
+      ${history.length ? `<div class="glass-card">
+        <h2 class="card-title">Historical Comparison</h2>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Result</th><th>Scope</th><th>Pass</th><th>Status</th><th>Gate</th><th>Capture FPS</th><th>Game FPS</th><th>P99 ms</th><th>RAM MiB</th></tr></thead>
+          <tbody>${history.slice().reverse().map((h) => `<tr>
+            <td>${esc(h.label)}</td><td>${esc(h.scope)}</td><td>${esc(h.pass)}</td><td>${pill(h.status)}</td>
+            <td>${pill(h.gateOverall || "-")}</td>
+            <td class="mono">${esc(h.capture ?? "-")}</td><td class="mono">${esc(h.game ?? "-")}</td>
+            <td class="mono">${esc(h.p99 ?? "-")}</td><td class="mono">${esc(h.ram ?? "-")}</td></tr>`).join("")}</tbody>
+        </table></div>
+      </div>` : ""}
+    </div>`;
+  }
+
+  function renderRunDetail(run, isNewest) {
+    const screen = run.screen || {};
+    if (!Object.keys(screen).length) {
+      const reason = run.zip_path
+        ? "No results screen or pass summary could be read from this ZIP."
+        : `${NO_ZIP} at ${run.importPath || "the imported path"}. It was moved or deleted, so this run has no metrics to show.`;
+      return `<div class="glass-card">
+        <div class="section-head"><h2>${esc(run.label || "Run")}</h2>${pill(run.status || "-", runStatusClass(run))}</div>
+        <div class="empty-state">${esc(reason)}</div>
+      </div>`;
+    }
+    const hint = [
+      isNewest ? "Newest run" : "", run.kit, run.profile, runDateText(run),
+      run.hasScreen ? "" : "built from the kit's pass summaries (no FairBench results screen)",
+    ].filter(Boolean).join(DOT);
     const res = screen.results || {};
-    const passes = res["Per-Pass Breakdown"] || [];
-    const tabs = ["All Passes", "pass0_prologue", "pass1_save1", "pass2_save2", "pass3_city"].map((name) =>
-      `<button class="tab-btn ${selectedPass === name ? "active" : ""}" data-result-tab="${esc(name)}">${esc(name)}</button>`).join("");
-    const breakdown = passes.filter((p) => selectedPass === "All Passes" || p.pass === selectedPass).map((p) => `
+    const passes = [].concat(res["Per-Pass Breakdown"] || []);
+    const passNames = passes.length ? passes.map((p) => p.pass) : ["pass0_prologue", "pass1_save1", "pass2_save2", "pass3_city"];
+    const activePass = passNames.includes(selectedPass) ? selectedPass : "All Passes"; // pass names differ between kits
+    const tabs = ["All Passes", ...passNames].map((name) =>
+      `<button class="tab-btn ${activePass === name ? "active" : ""}" data-result-tab="${esc(name)}">${esc(name)}</button>`).join("");
+    const breakdown = passes.filter((p) => activePass === "All Passes" || p.pass === activePass).map((p) => `
       <div class="pass-row">
         <span class="p-name">${esc(p.pass)}</span>
         <span>avg ${esc(p.avgFps ?? "-")} FPS &nbsp; min ${esc(p.minFps ?? "-")} &nbsp; max ${esc(p.maxFps ?? "-")} &nbsp; 1% ${esc(p.low1Fps ?? "-")} &nbsp; 0.1% ${esc(p.low01Fps ?? "-")}</span>
@@ -589,12 +972,11 @@
       return pill(`${k}: ${shown}`, badgeClass(shown), gateTooltip(k, raw));
     }).join("");
     const hasManualGate = keys.some((k) => displayGateStatus(k, strip[k]) === "MANUAL");
-    return `<div class="view">
-      <div class="glass-card">
+    return `<div class="glass-card">
         <div class="section-head" style="justify-content:space-between;">
-          <div><h2>${esc(screen.runId || data.latestLabel || "FairBench Result")}</h2>
-          <span class="hint">Latest FairBench summary</span></div>
-          <button class="btn btn-sm btn-primary" id="exportResultsPng">Export PNG</button>
+          <div><h2>${esc(screen.runId || run.label || "FairBench Result")}</h2>
+          <span class="hint">${esc(hint)}</span></div>
+          <div class="run-head-side">${pill(run.status || "-", runStatusClass(run))}<button class="link-btn" id="jumpToRanking">Jump to ranking</button></div>
         </div>
         <div class="results-tabs">${tabs}</div>
         <div class="results-grid">
@@ -618,42 +1000,60 @@
           <div class="glass-panel results-card">
             <div class="results-label">Settings &amp; RT Lock</div>
             <div class="kv-list">${kvRows(screen.settings)}</div>
-            <div class="sub-heading">Frame Generation</div>
-            <div class="kv-list">${kvRows(screen.frameGeneration)}</div>
-            <div class="sub-heading">Resolution Scaling</div>
-            <div class="kv-list">${kvRows(screen.resolutionScaling)}</div>
-            <div class="sub-heading">Ray Tracing</div>
-            <div class="kv-list">${kvRows(screen.rayTracing)}</div>
+            ${kvSection("Frame Generation", screen.frameGeneration)}
+            ${kvSection("Resolution Scaling", screen.resolutionScaling)}
+            ${kvSection("Ray Tracing", screen.rayTracing)}
           </div>
         </div>
       </div>
       <div class="glass-card integrity-strip">
         <div class="results-label">Integrity Gate Strip</div>
         <div class="badge-row">${stripPills}</div>
-        <div class="hash-line">fairbench_director.dll SHA-256: ${esc(strip["fairbench_director.dll SHA-256"] || "-")} &nbsp;|&nbsp; mode: ${esc(strip.directorMode || "-")}</div>
-        <div class="hash-line">Active Timeline SHA-256: ${esc(strip["Active Timeline SHA-256"] || "-")} &nbsp;|&nbsp; ${esc(strip["Active Timeline JSON"] || "-")}</div>
+        ${run.hasScreen ? `<div class="hash-line">fairbench_director.dll SHA-256: ${esc(strip["fairbench_director.dll SHA-256"] || "-")} &nbsp;|&nbsp; mode: ${esc(strip.directorMode || "-")}</div>
+        <div class="hash-line">Active Timeline SHA-256: ${esc(strip["Active Timeline SHA-256"] || "-")} &nbsp;|&nbsp; ${esc(strip["Active Timeline JSON"] || "-")}</div>` : ""}
         ${hasManualGate ? `<div class="hash-line manual-note" title="${esc(MANUAL_GATE_NOTE)}">${esc(MANUAL_GATE_NOTE)}</div>` : ""}
-      </div>
-      ${history.length ? `<div class="glass-card">
-        <h2 class="card-title">Historical Comparison</h2>
-        <div class="table-wrap"><table>
-          <thead><tr><th>Result</th><th>Scope</th><th>Pass</th><th>Status</th><th>Gate</th><th>Capture FPS</th><th>Game FPS</th><th>P99 ms</th><th>RAM MiB</th></tr></thead>
-          <tbody>${history.slice().reverse().map((h) => `<tr>
-            <td>${esc(h.label)}</td><td>${esc(h.scope)}</td><td>${esc(h.pass)}</td><td>${pill(h.status)}</td>
-            <td>${pill(h.gateOverall || "-")}</td>
-            <td class="mono">${esc(h.capture ?? "-")}</td><td class="mono">${esc(h.game ?? "-")}</td>
-            <td class="mono">${esc(h.p99 ?? "-")}</td><td class="mono">${esc(h.ram ?? "-")}</td></tr>`).join("")}</tbody>
-        </table></div>
-      </div>` : ""}
-    </div>`;
+      </div>`;
   }
 
   function wireResults() {
-    $$("[data-result-tab]", $("#viewRoot")).forEach((btn) => {
+    const root = $("#viewRoot");
+    $$("[data-result-tab]", root).forEach((btn) => {
       btn.onclick = () => { selectedPass = btn.dataset.resultTab; renderView(); };
     });
+    const runs = resultRuns();
     const exp = $("#exportResultsPng");
-    if (exp) exp.onclick = () => call("export_results_png");
+    if (exp) exp.onclick = () => {
+      const run = selectedRun(runs);
+      if (isTauri()) call("export_results_png", run ? run.zip_path : "");
+      else call("export_results_png");
+    };
+    const picker = $("#resultsRunSelect");
+    if (picker) picker.onchange = () => selectRun(picker.value, "#resultsRunSelect");
+    const jump = $("#jumpToRanking");
+    if (jump) jump.onclick = () => $("#rankingCard")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    $$("[data-rank-sort]", root).forEach((btn) => {
+      btn.onclick = () => {
+        const key = btn.dataset.rankSort;
+        const dir = rankSort.key !== key ? RANK_COLUMNS[key].first : rankSort.dir === "asc" ? "desc" : "asc";
+        rankSort = { key, dir };
+        rerenderResults(`[data-rank-sort="${key}"]`);
+      };
+    });
+    $$("tr[data-run-row]", root).forEach((row) => {
+      row.onclick = (event) => {
+        if (event.target.closest("[data-run-actions]")) return;
+        selectRun(row.dataset.runRow);
+      };
+    });
+    $$("[data-run-zip], [data-run-folder]", root).forEach((btn) => {
+      btn.onclick = (event) => {
+        event.stopPropagation();
+        const selectInFolder = btn.dataset.runFolder !== undefined;
+        const id = selectInFolder ? btn.dataset.runFolder : btn.dataset.runZip;
+        const run = runs.find((item) => item.id === id);
+        openResultZip(run ? run.zip_path : "", selectInFolder);
+      };
+    });
   }
 
   function renderGates() {
@@ -691,9 +1091,15 @@
         <div class="section-head" style="justify-content:space-between;">
           <div><h2 class="card-title">4-Gate + Item 5</h2>
           <div class="card-sub">${esc(data.latestLabel || "No benchmark results yet")}</div></div>
-          <div class="badge-row">
-            ${pill(`Overall: ${data.gateOverall || "-"}`, badgeClass(data.gateOverall))}
-            ${pill(`consoleValuesHeld: ${held === true ? "true" : held === false ? "false" : "-"}`, held === true ? "pass" : held === false ? "fail" : "")}
+          <div class="gates-head-side">
+            <div class="badge-row">
+              ${pill(`Overall: ${data.gateOverall || "-"}`, badgeClass(data.gateOverall))}
+              ${pill(`consoleValuesHeld: ${held === true ? "true" : held === false ? "false" : "-"}`, held === true ? "pass" : held === false ? "fail" : "")}
+            </div>
+            <div class="toolbar-group">
+              <button class="btn btn-sm" id="openElevatedLogs" title="Open %TEMP%\\LunaBench">Open Elevated Logs</button>
+              <button class="btn btn-sm" id="openZipsFolder">Open Zips Folder</button>
+            </div>
           </div>
         </div>
         <div class="gates-grid">${gateCards}</div>
@@ -714,6 +1120,10 @@
     $$("[data-failed-open]", $("#viewRoot")).forEach((btn) => {
       btn.onclick = () => call("open_failed_folder", btn.dataset.failedOpen);
     });
+    const elevLogs = $("#openElevatedLogs");
+    if (elevLogs) elevLogs.onclick = () => call("open_elevated_logs_folder");
+    const zips = $("#openZipsFolder");
+    if (zips) zips.onclick = () => call("open_kit_zips_folder");
   }
 
   function renderDirector() {
@@ -829,10 +1239,6 @@
             <div class="label-col"><div class="label">Active Kit</div></div>
             <div class="value">${esc(s.testKit || "-")}</div>
           </div>
-          <div class="setting-row">
-            <div class="label-col"><div class="label">Profile</div></div>
-            <div class="value">${esc(s.profile || "-")}</div>
-          </div>
         </div>
         <div class="glass-card" style="grid-column:1/-1;">
           <h2 class="card-title">Kit &amp; Workspace</h2>
@@ -907,14 +1313,21 @@
   function renderView() {
     const root = $("#viewRoot");
     if (!root || !state) return;
+    // Results re-renders on every selection, sort and refresh: keep the scroll position there.
+    const keepScroll = current === "results" && renderedView === "results";
+    const scrollTop = keepScroll ? root.scrollTop : 0;
+    const rankLeft = keepScroll ? ($(".rank-wrap", root)?.scrollLeft || 0) : 0;
     let html = "";
     if (current === "benchmarks") { html = renderBenchmarks(); root.innerHTML = html; wireBenchmarks(); }
-    else if (current === "queue") { html = renderQueue(); root.innerHTML = html; wireQueue(); }
+    else if (current === "builds") { html = renderBuilds(); root.innerHTML = html; wireBuilds(); }
     else if (current === "results") { html = renderResults(); root.innerHTML = html; wireResults(); }
     else if (current === "gates") { html = renderGates(); root.innerHTML = html; wireGates(); }
     else if (current === "director") { html = renderDirector(); root.innerHTML = html; wireDirector(); }
     else { html = renderSettings(); root.innerHTML = html; wireSettings(); }
-    root.scrollTop = 0;
+    root.scrollTop = scrollTop;
+    const rankWrap = rankLeft ? $(".rank-wrap", root) : null;
+    if (rankWrap) rankWrap.scrollLeft = rankLeft;
+    renderedView = current;
     updateLiveStrip(state.live || {});
   }
 
@@ -924,10 +1337,13 @@
     if (!stateEl) return;
     stateEl.textContent = live.state || "IDLE";
     stateEl.classList.toggle("running", Boolean(live.running));
-    const p = $("#livePass"); if (p) p.textContent = live.pass || "pass0_prologue -> pass3_city";
+    const p = $("#livePass");
+    if (p) p.textContent = live.scene ? `Scene: ${live.scene}${live.retry ? ` (${live.retry})` : ""}` : (live.pass || "Scene: -");
     const e = $("#liveElapsed"); if (e) e.textContent = `Elapsed: ${Number(live.elapsed || 0).toFixed(1)}s`;
     const f = $("#liveFps"); if (f) f.textContent = `Live FPS: ${live.fps || "-"}`;
     const v = $("#liveVram"); if (v) v.textContent = `VRAM: ${live.vram || "-"}`;
+    const ft = $("#liveFrametime"); if (ft) ft.textContent = `Frame: ${live.frametime || "-"}`;
+    const dr = $("#liveDraws"); if (dr) dr.textContent = `Draws: ${live.draws || "-"}`;
   }
 
   async function refreshState() {
@@ -973,11 +1389,20 @@
     if (submit) submit.onclick = async () => {
       const text = $("#buildUrls").value.trim();
       const result = await call("add_builds", text);
-      if (result && result.ok) { closeModal(); $("#buildUrls").value = ""; current = "queue"; updateNav(); updateTopbar(); renderView(); }
+      if (result && result.ok) { closeModal(); $("#buildUrls").value = ""; current = "benchmarks"; updateNav(); updateTopbar(); renderView(); }
     };
     const impExe = $("#importExe"); if (impExe) impExe.onclick = () => call("import_local_build", false);
     const impFolder = $("#importFolder"); if (impFolder) impFolder.onclick = () => call("import_local_build", true);
+    const cardClose = $("#runCardClose"); if (cardClose) cardClose.onclick = () => $("#runCard").classList.add("hidden");
+    const cardFolder = $("#runCardFolder"); if (cardFolder) cardFolder.onclick = () => openResultZip(completedZip, true);
+    const cardZip = $("#runCardZip"); if (cardZip) cardZip.onclick = () => openResultZip(completedZip, false);
+    const cardView = $("#runCardView"); if (cardView) cardView.onclick = viewCompletedRun;
     document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
+    document.addEventListener("contextmenu", (e) => {
+      if (!e.target.closest("input, textarea, [contenteditable='true']")) {
+        e.preventDefault();
+      }
+    });
   }
 
   window.previewShowView = (view) => {

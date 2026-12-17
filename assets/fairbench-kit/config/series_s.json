@@ -1,0 +1,431 @@
+{
+    "profile": "series-s",
+    "deviceType": "series_s",
+    "standard": "fairbench: console parity settings at 60 fps, upscaler off, framegen off, shortcuts off",
+    "resolution": "1920x1080",
+    "width": 1920,
+    "height": 1080,
+    "frameRate": 60,
+    "upscaler": "off",
+    "frameGeneration": false,
+    "rtTier": {
+        "bvh_quality": "low",
+        "rt_directional_shadows": "low",
+        "rt_local_shadows": "low",
+        "rt_lod_light_shadows": "off",
+        "rt_dynamic_shadows": "on"
+    },
+    "wipeEnvPrefixes": [
+        "LARP",
+        "VIC",
+        "VICTYX",
+        "OREO",
+        "MOTHERCORE",
+        "AURA",
+        "XCL",
+        "DXVK",
+        "VICTORY",
+        "RAFX",
+        "DAGORHIR",
+        "FUNK",
+        "FUNK_LARP",
+        "CLANCY",
+        "KAIXABANK"
+    ],
+    "switches": [
+        {
+            "name": "FRAME_RATE",
+            "value": "60"
+        },
+        {
+            "name": "UPSCALER",
+            "value": "off"
+        },
+        {
+            "name": "UPSCALER_SCALE",
+            "value": "0.6667"
+        },
+        {
+            "name": "NATIVE_SIZE",
+            "value": ""
+        },
+        {
+            "name": "NATIVE_OUTPUT",
+            "value": ""
+        },
+        {
+            "name": "DLSS",
+            "value": "0"
+        },
+        {
+            "name": "DLSS_MODE",
+            "value": ""
+        },
+        {
+            "name": "FSR",
+            "value": "0"
+        },
+        {
+            "name": "FRAME_GENERATION",
+            "value": "0"
+        },
+        {
+            "name": "FRAME_GENERATOR",
+            "value": ""
+        },
+        {
+            "name": "FRAMEGEN",
+            "value": "0"
+        },
+        {
+            "name": "REFLEX",
+            "value": "off"
+        },
+        {
+            "name": "TEXTURE_DETAIL",
+            "value": "full"
+        },
+        {
+            "name": "KEPT_MIPS_MB",
+            "value": ""
+        },
+        {
+            "name": "LOD_SCALE",
+            "value": ""
+        },
+        {
+            "name": "RT_FAST_BUILD",
+            "value": "off"
+        },
+        {
+            "name": "NV_FAST_FLOAT",
+            "value": "0"
+        },
+        {
+            "name": "F16_NATIVE",
+            "value": "0"
+        },
+        {
+            "name": "INTERP_HIGH_HALF",
+            "value": "0"
+        },
+        {
+            "name": "FP16",
+            "value": "0"
+        },
+        {
+            "name": "NATIVE_FP16",
+            "value": "0"
+        },
+        {
+            "name": "FAST_MATH",
+            "value": "0"
+        },
+        {
+            "name": "NO_VIGNETTE",
+            "value": "0"
+        },
+        {
+            "name": "NO_AIM_VIGNETTE",
+            "value": "0"
+        },
+        {
+            "name": "NO_DOF",
+            "value": "0"
+        },
+        {
+            "name": "NO_LENS_FLARE",
+            "value": "0"
+        },
+        {
+            "name": "NO_SCREEN_OVERLAY",
+            "value": "0"
+        },
+        {
+            "name": "NO_SCREEN_GRADIENT",
+            "value": "0"
+        },
+        {
+            "name": "LEAVE_OUT",
+            "value": ""
+        },
+        {
+            "name": "SKIP_PIPELINES",
+            "value": ""
+        },
+        {
+            "name": "PIPELINE_DROP_MS",
+            "value": ""
+        },
+        {
+            "name": "PIPELINE_WAIT_MS",
+            "value": ""
+        },
+        {
+            "name": "ASYNC_PIPELINES",
+            "value": "0"
+        },
+        {
+            "name": "TITLE_DEFAULTS",
+            "value": "0"
+        },
+        {
+            "name": "TAA_BYPASS",
+            "value": "0"
+        },
+        {
+            "name": "VIGNETTE",
+            "value": "on"
+        },
+        {
+            "name": "DOF",
+            "value": "on"
+        },
+        {
+            "name": "SHADER_OPT",
+            "value": ""
+        }
+    ],
+    "settingsIni": {
+        "resolution": "1920x1080",
+        "frame_rate": "60 ; console 30",
+        "scaling_mode": "1/1",
+        "taa": "2",
+        "motion_blur": "on",
+        "motion_blur_limit": "16",
+        "motion_blur_scale": "1",
+        "gamma": "15",
+        "sync_interval": "1 ; console 2",
+        "desired_fps": "60 ; console 30",
+        "directional_shadow_quality": "medium",
+        "global_illumination_quality": "medium",
+        "graphics_quality_preset": "0",
+        "lighting_quality": "medium",
+        "local_shadow_quality": "low",
+        "mirror_quality": "high",
+        "particle_quality": "medium",
+        "reflection_quality": "low",
+        "subsurface_scatter_quality": "medium",
+        "tessellation": "low",
+        "texture_quality": "medium",
+        "volumetrics_quality": "4",
+        "water_quality": "4",
+        "async_compute_enabled": "on",
+        "alpha_transmission": "high",
+        "bvh_quality": "low",
+        "damage_models_enabled": "on",
+        "decal_quality": "high",
+        "decoration_texture_shift": "1",
+        "deepsurface_quality": "high",
+        "directional_screen_space_shadow_quality": "0",
+        "fur_display_quality": "medium",
+        "grass_lod": "0.8",
+        "hair_gpu_memory_budget": "low",
+        "hair_simulation_quality": "low",
+        "object_detail_distance": "1",
+        "texture_distance_all": "1",
+        "texture_distance_high_mat": "0.25",
+        "texture_distance_medium_mat": "0.5",
+        "texture_distance_low_mat": "1",
+        "texture_distance_buildings": "1",
+        "texture_distance_objects": "1",
+        "texture_distance_hd_models": "1",
+        "texture_distance_lone_hd": "1",
+        "texture_distance_distant": "2",
+        "texture_distance_far_1": "4",
+        "texture_distance_far_2": "8",
+        "texture_distance_far_3": "16",
+        "texture_distance_far_4": "32",
+        "small_cull_threshold": "1",
+        "texture_upgrades_a_frame": "5",
+        "texture_streaming_quality": "low",
+        "lens_flares_screen_res_div_exponent": "2",
+        "people_texture_limit": "ultra",
+        "people_props_texture_limit": "ultra",
+        "pom_quality": "medium",
+        "rt_directional_shadows": "low",
+        "rt_local_shadows": "low",
+        "rt_lod_light_shadows": "off",
+        "rt_dynamic_shadows": "on",
+        "shadow_alpha_shadow_quality": "low",
+        "shadow_alpha_tinted_shadows": "off",
+        "shadow_grass_shadows": "low",
+        "shadow_long_shadows": "off",
+        "shadow_particle_shadows": "on",
+        "shadow_soft_shadows": "high",
+        "sharpen_intensity": "1",
+        "ssro_sample_count": "2",
+        "transfer_queues_enabled": "on",
+        "tree_quality": "low",
+        "tree_tessellation_enabled": "off",
+        "imposter_quality": "low",
+        "vehicle_lod_bias": "0",
+        "vehicle_texture_limit": "medium",
+        "vehicle_hd_count": "0",
+        "volumetrics_lighting_quality": "low",
+        "volumetrics_raymarch_resolution_unclamped": "off",
+        "water_lighting_quality": "high",
+        "water_reflection_res_x": "512",
+        "water_reflection_res_y": "256",
+        "water_reflection_ssr": "on",
+        "water_simulation_quality": "medium",
+        "water_surface_wave_sim_quality": "medium",
+        "water_tessellation_quality": "low",
+        "weapon_texture_limit": "low",
+        "world_height_shadow_quality": "0",
+        "map_msaa": "off",
+        "vrs_enabled": "off",
+        "timecycle_quality": "low",
+        "texture_level_bias": "-1.5"
+    },
+    "expect": {
+        "resolution": "1920x1080",
+        "frame_rate": "60",
+        "scaling_mode": "1/1",
+        "taa": "2",
+        "motion_blur": "on",
+        "motion_blur_limit": "16",
+        "motion_blur_scale": "1",
+        "gamma": "15",
+        "sync_interval": "1",
+        "desired_fps": "60",
+        "directional_shadow_quality": "medium",
+        "global_illumination_quality": "medium",
+        "graphics_quality_preset": "0",
+        "lighting_quality": "medium",
+        "local_shadow_quality": "low",
+        "mirror_quality": "high",
+        "particle_quality": "medium",
+        "reflection_quality": "low",
+        "subsurface_scatter_quality": "medium",
+        "tessellation": "low",
+        "texture_quality": "medium",
+        "volumetrics_quality": "4",
+        "water_quality": "4",
+        "async_compute_enabled": "on",
+        "alpha_transmission": "high",
+        "bvh_quality": "low",
+        "damage_models_enabled": "on",
+        "decal_quality": "high",
+        "decoration_texture_shift": "1",
+        "deepsurface_quality": "high",
+        "directional_screen_space_shadow_quality": "0",
+        "fur_display_quality": "medium",
+        "grass_lod": "0.8",
+        "hair_gpu_memory_budget": "low",
+        "hair_simulation_quality": "low",
+        "object_detail_distance": "1",
+        "texture_distance_all": "1",
+        "texture_distance_high_mat": "0.25",
+        "texture_distance_medium_mat": "0.5",
+        "texture_distance_low_mat": "1",
+        "texture_distance_buildings": "1",
+        "texture_distance_objects": "1",
+        "texture_distance_hd_models": "1",
+        "texture_distance_lone_hd": "1",
+        "texture_distance_distant": "2",
+        "texture_distance_far_1": "4",
+        "texture_distance_far_2": "8",
+        "texture_distance_far_3": "16",
+        "texture_distance_far_4": "32",
+        "small_cull_threshold": "1",
+        "texture_upgrades_a_frame": "5",
+        "texture_streaming_quality": "low",
+        "lens_flares_screen_res_div_exponent": "2",
+        "people_texture_limit": "ultra",
+        "people_props_texture_limit": "ultra",
+        "pom_quality": "medium",
+        "rt_directional_shadows": "low",
+        "rt_local_shadows": "low",
+        "rt_lod_light_shadows": "off",
+        "rt_dynamic_shadows": "on",
+        "shadow_alpha_shadow_quality": "low",
+        "shadow_alpha_tinted_shadows": "off",
+        "shadow_grass_shadows": "low",
+        "shadow_long_shadows": "off",
+        "shadow_particle_shadows": "on",
+        "shadow_soft_shadows": "high",
+        "sharpen_intensity": "1",
+        "ssro_sample_count": "2",
+        "transfer_queues_enabled": "on",
+        "tree_quality": "low",
+        "tree_tessellation_enabled": "off",
+        "imposter_quality": "low",
+        "vehicle_lod_bias": "0",
+        "vehicle_texture_limit": "medium",
+        "vehicle_hd_count": "0",
+        "volumetrics_lighting_quality": "low",
+        "volumetrics_raymarch_resolution_unclamped": "off",
+        "water_lighting_quality": "high",
+        "water_reflection_res_x": "512",
+        "water_reflection_res_y": "256",
+        "water_reflection_ssr": "on",
+        "water_simulation_quality": "medium",
+        "water_surface_wave_sim_quality": "medium",
+        "water_tessellation_quality": "low",
+        "weapon_texture_limit": "low",
+        "world_height_shadow_quality": "0",
+        "map_msaa": "off",
+        "vrs_enabled": "off",
+        "timecycle_quality": "low",
+        "texture_level_bias": "-1.5"
+    },
+    "cuts": [
+        {
+            "pattern": "kept mip levels: no more than",
+            "what": "texture levels capped"
+        },
+        {
+            "pattern": "RT_FAST_BUILD active",
+            "what": "fast (lower quality) ray tracing builds"
+        },
+        {
+            "pattern": "dropped without a wait",
+            "what": "pipelines dropped while compiling (missing draws)"
+        },
+        {
+            "pattern": "LEAVE_OUT|left out of",
+            "what": "shaders or draws left out"
+        },
+        {
+            "pattern": "strips|vignette .*off|no (dof|lens flare)",
+            "what": "post effects removed"
+        },
+        {
+            "pattern": "object detail distance put back to (?!1\\b|1\\.0)",
+            "what": "distance (LOD) held below the game's"
+        },
+        {
+            "pattern": "texture detail.*(1|2) levels? down",
+            "what": "texture detail lowered"
+        },
+        {
+            "pattern": "(fast.?float|half precision|f16 native)[^=\\n]*\\b(on|live|active)\\b",
+            "what": "shader precision lowered"
+        },
+        {
+            "pattern": "dropped per frame: (0\\.[1-9]|[1-9][0-9.]*) without a host pipeline",
+            "what": "draws dropped while their pipeline is missing"
+        },
+        {
+            "pattern": "stream loads refused [1-9][0-9]* for the title's budget",
+            "what": "texture streaming held back by a budget"
+        },
+        {
+            "pattern": "16-bit|native 16|SHADER_OPT=[1-9]",
+            "what": "shader math lowered (16-bit / fast options)"
+        },
+        {
+            "pattern": "(?i)\\b(540p|960x540|1280x720|720p)\\b",
+            "what": "resolution downscale below console target"
+        },
+        {
+            "pattern": "(?i)(replaced\\s+[1-9]\\d*\\s+programs|shader[-_ ]replace(ment)?\\s*(active|loaded|enabled|=1))",
+            "what": "shader replacement active"
+        },
+        {
+            "pattern": "(?i)(fg_enabled\\s*=\\s*true|frame[_ ]?generation\\s*[:=]\\s*(on|1|true)|POST_REARM_GRACE)",
+            "what": "frame generation active or fabricated counter"
+        }
+    ]
+}

@@ -20,9 +20,9 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 13h6V4H4v9Zm0 7h6v-5H4v5Zm10 0h6V11h-6v9Zm0-16v5h6V4h-6Z"/></svg>
           <span>Benchmarks</span>
         </button>
-        <button class="nav-item" data-view="queue">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16v2H4V6Zm0 5h16v2H4v-2Zm0 5h10v2H4v-2Z"/></svg>
-          <span>Queue</span>
+        <button class="nav-item" data-view="builds">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6Zm2 3v9h14V9H5Z"/></svg>
+          <span>Builds</span>
         </button>
         <button class="nav-item" data-view="results">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19V9h3v10H5Zm5.5 0V4h3v15h-3ZM16 19v-7h3v7h-3Z"/></svg>
@@ -88,6 +88,22 @@
       </div>
     </div>
   </div>
+
+  <section class="run-card glass-panel hidden" id="runCard" role="status" aria-live="polite" aria-labelledby="runCardTitle">
+    <div class="run-card-head">
+      <h2 id="runCardTitle">Run completed</h2>
+      <button class="icon-btn" id="runCardClose" title="Dismiss" aria-label="Dismiss">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+    <div class="run-card-run" id="runCardRun"></div>
+    <div class="run-card-file mono" id="runCardFile"></div>
+    <div class="run-card-actions">
+      <button class="btn btn-sm" id="runCardFolder">Open Results Folder</button>
+      <button class="btn btn-sm" id="runCardZip">Open ZIP</button>
+      <button class="btn btn-sm btn-primary" id="runCardView">View Results</button>
+    </div>
+  </section>
 
   <div class="toast hidden" id="toast"></div>
   <script src="app.js"></script>

@@ -1,0 +1,116 @@
+{
+  "name": "fairbench_director_ipc",
+  "version": "1.0",
+  "pipe": "\\\\.\\pipe\\fairbench_director",
+  "encoding": "newline-delimited JSON",
+  "hotkeys": {
+    "F9": "start/stop Record Mode",
+    "F10": "drop event marker"
+  },
+  "commands": [
+    {
+      "cmd": "hello",
+      "reply": {
+        "ok": true,
+        "service": "fairbench_director",
+        "version": "1.0",
+        "supported": "bool",
+        "features": [
+          "camera",
+          "set_camera",
+          "weather",
+          "follow_entity",
+          "firefight",
+          "explosion"
+        ],
+        "reason": "str"
+      }
+    },
+    {
+      "cmd": "ping"
+    },
+    {
+      "cmd": "record_arm",
+      "fields": {
+        "timeline": "output timelines\\pass<N>_spline.json",
+        "pass": "pass0_prologue|pass1_save1|pass2_save2|pass3_city"
+      },
+      "hotkeys": "F9 toggles recording; F10 adds marker"
+    },
+    {
+      "cmd": "record_stop"
+    },
+    {
+      "cmd": "record_status"
+    },
+    {
+      "cmd": "replay",
+      "fields": {
+        "timeline": "path to fairbench_spline_v1 JSON",
+        "duration": "seconds"
+      },
+      "reply": {
+        "ok": "bool",
+        "mode": "catmull_rom"
+      }
+    },
+    {
+      "cmd": "replay_stop"
+    },
+    {
+      "cmd": "set_camera",
+      "fields": {
+        "x": "f64",
+        "y": "f64",
+        "z": "f64",
+        "pitch": "f64",
+        "yaw": "f64",
+        "roll": "f64"
+      }
+    },
+    {
+      "cmd": "weather",
+      "fields": {
+        "state": "clear|overcast|rain_wet|dusk_neon or int 0-3"
+      }
+    },
+    {
+      "cmd": "follow_entity",
+      "fields": {
+        "entity": "i32",
+        "orbit": "f64"
+      }
+    },
+    {
+      "cmd": "firefight",
+      "fields": {
+        "seed": "u32",
+        "t": "f64"
+      }
+    },
+    {
+      "cmd": "explosion",
+      "fields": {
+        "x": "f64",
+        "y": "f64",
+        "z": "f64",
+        "t": "f64"
+      }
+    },
+    {
+      "cmd": "shutdown"
+    }
+  ],
+  "host_exports": {
+    "fairbench_director_camera": "int fn(double out[7]) // x,y,z,pitch,yaw,roll,t; return 1 on success",
+    "fairbench_director_set_camera": "int fn(double x,y,z,pitch,yaw,roll)",
+    "fairbench_director_set_weather": "int fn(int state) // 0 clear,1 overcast,2 rain_wet,3 dusk_neon",
+    "fairbench_director_follow_entity": "int fn(int entityId, double orbit); -1 ends follow",
+    "fairbench_director_firefight": "int fn(uint32 seed, double triggerT)",
+    "fairbench_director_explosion": "int fn(double x,double y,double z,double triggerT)"
+  },
+  "fallback": {
+    "when": "injection fails, pipe timeout, or host lacks fairbench_director_camera/set_camera exports",
+    "mode": "input_fallback"
+  }
+}
