@@ -441,7 +441,12 @@
         <span class="metric" id="liveDraws">Draws: -</span>
       </div>
       <div class="bench-split">
-        <section class="bench-main">${renderQueueCard()}</section>
+        <section class="bench-main">
+          <div class="glass-card console-card">
+            <div class="console-head"><h2>Live Console</h2><div class="console-head-actions"><span class="console-sub">run:log</span><button class="btn btn-sm console-logs-btn" id="openLiveLogsFolder" title="Open %TEMP%\\LunaBench">Open Logs Folder</button></div></div>
+            <pre class="live-console" id="liveConsole">${esc(consoleText)}</pre>
+          </div>
+        </section>
         <aside class="bench-side">
           <div class="glass-card recent-card">
             <div class="recent-head"><h2>Recent Run</h2><button class="link-btn" id="viewResultsLink">View Results</button></div>
@@ -451,10 +456,7 @@
             </div>
             <div class="gate-dots">${gateDots}</div>
           </div>
-          <div class="glass-card console-card">
-            <div class="console-head"><h2>Live Console</h2><div class="console-head-actions"><span class="console-sub">run:log</span><button class="btn btn-sm console-logs-btn" id="openLiveLogsFolder" title="Open %TEMP%\\LunaBench">Open Logs Folder</button></div></div>
-            <pre class="live-console" id="liveConsole">${esc(consoleText)}</pre>
-          </div>
+          ${renderQueueCard()}
         </aside>
       </div>
     </div>`;
