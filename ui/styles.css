@@ -999,3 +999,8 @@ code { font-size: 12px; }
   flex-direction: column;
   overflow: hidden;
 }
+
+/* Old Luna logo beside the Luna Bench wordmark */
+.wordmark { display: flex; align-items: center; gap: 10px; }
+.wordmark .brand-logo { width: 34px; height: 34px; flex: 0 0 auto; object-fit: contain; border-radius: 6px; mix-blend-mode: screen; }
+.wordmark span { line-height: 1.15; }
