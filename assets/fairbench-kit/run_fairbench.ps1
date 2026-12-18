@@ -1806,7 +1806,7 @@ try {
                 }
             }
 
-            # D. Early console parity probe: report-only warning on readback mismatch/downscale
+            # D. Early console parity probe: cancel immediately on readback mismatch/downscale
             if (-not $passAborted -and $nowUtc -ge $nextParityCheckUtc) {
                 $nextParityCheckUtc = $nowUtc.AddSeconds(2)
                 try {
@@ -1814,11 +1814,21 @@ try {
                         $probeText = [IO.File]::ReadAllText($passLogPath)
                         if ($probeText.EndsWith("`n") -and [regex]::IsMatch($probeText, '(?m)readback #\d+:')) {
                             $probeParity = Test-ConsoleParity $probeText
-                            if (-not $probeParity.held -and -not $passResults[$passName].parityWarned) {
-                                Write-Host ("  PARITY_WARN: console parity mismatch during {0}; continuing (report-only) [{1}]" -f $passName, (Format-ParityMismatch $probeParity)) -ForegroundColor Yellow
+                            if (-not $probeParity.held) {
+                                $why = "Console parity check failed (consoleValuesHeld=false) during ${passName}: $(Format-ParityMismatch $probeParity)"
+                                Write-Host "  PARITY_FAILED: $why" -ForegroundColor Red
+                                $passResults[$passName].status = 'PARITY_FAILED'
                                 $passResults[$passName].consoleValuesHeld = $false
-                                $passResults[$passName].parityWarned = $true
-                                $passResults[$passName].parityMismatch = $true
+                                $passResults[$passName].elapsedSec = [math]::Round($elapsedSec, 2)
+                                $passResults[$passName].reachedWorld = [bool]$worldReachedAt
+                                $passResults[$passName].reason = $why
+                                Write-AtomicJson $passResults[$passName] $passStatusPath 4
+                                $overallStatus = 'CANCELLED'
+                                $failureKind = 'CONSOLE_VALUES_NOT_HELD'
+                                $stoppedAtPass = $passName
+                                $stopReason = $why
+                                $passAborted = $true
+                                break
                             }
                         }
                     }
@@ -1870,23 +1880,19 @@ try {
                 $passResults[$passName].elapsedSec = [math]::Round($completedElapsedSec, 2)
                 $passResults[$passName].reason = 'completed'
                 Write-AtomicJson $passResults[$passName] $passStatusPath 4
-            } elseif ($finalPassParity -and $finalPassParity.noReadback) {
-                Write-Host "  PARITY_UNVERIFIED: no_readback; continuing pass" -ForegroundColor Yellow
-                $passResults[$passName].status = 'COMPLETED'
-                $passResults[$passName].consoleValuesHeld = $false
-                $passResults[$passName].parityUnverified = $true
-                $passResults[$passName].elapsedSec = [math]::Round($completedElapsedSec, 2)
-                $passResults[$passName].reason = 'completed (parity unverified: no_readback)'
-                Write-AtomicJson $passResults[$passName] $passStatusPath 4
             } else {
-                $why = "Console parity check mismatch at $passName; continuing (report-only)"
-                Write-Host ("  PARITY_WARN: {0} [{1}]" -f $why, (Format-ParityMismatch $finalPassParity)) -ForegroundColor Yellow
-                $passResults[$passName].status = 'COMPLETED'
+                $why = "Console parity check failed (consoleValuesHeld=false) at ${passName}: $(Format-ParityMismatch $finalPassParity)"
+                Write-Host "  PARITY_FAILED: $why" -ForegroundColor Red
+                $passResults[$passName].status = 'PARITY_FAILED'
                 $passResults[$passName].consoleValuesHeld = $false
-                $passResults[$passName].parityMismatch = $true
                 $passResults[$passName].elapsedSec = [math]::Round($completedElapsedSec, 2)
-                $passResults[$passName].reason = 'completed (parity mismatch: consoleValuesHeld=false)'
+                $passResults[$passName].reason = $why
                 Write-AtomicJson $passResults[$passName] $passStatusPath 4
+                $overallStatus = 'CANCELLED'
+                $failureKind = 'CONSOLE_VALUES_NOT_HELD'
+                $stoppedAtPass = $passName
+                $stopReason = $why
+                $passAborted = $true
             }
         }
 
@@ -2066,11 +2072,12 @@ finally {
         if (-not $passResults.Contains($rn) -or $passResults[$rn].status -ne 'COMPLETED') { $allFourCompleted = $false }
     }
     if (-not $held -and $overallStatus -eq 'COMPLETED') {
-        if ($parityUnverifiedOnly) {
-            Write-Host "  PARITY_UNVERIFIED: no_readback; continuing pass" -ForegroundColor Yellow
-        } else {
-            Write-Host ("  PARITY_WARN: final console parity mismatch; continuing (report-only) [{0}]" -f (Format-ParityMismatch $parityFinal)) -ForegroundColor Yellow
-        }
+        $overallStatus = 'CANCELLED'
+        if (-not $failureKind) { $failureKind = 'CONSOLE_VALUES_NOT_HELD' }
+        $firstNotDone = $requiredPasses | Where-Object { $passResults[$_].status -ne 'COMPLETED' } | Select-Object -First 1
+        $stoppedAtPass = if ($firstNotDone) { $firstNotDone } else { 'pass3_city' }
+        $stopReason = "Console values not held (consoleValuesHeld=false) during final audit: $(Format-ParityMismatch $parityFinal)"
+        Write-Host "  PARITY_FAILED: $stopReason" -ForegroundColor Red
     }
     if (-not $allFourCompleted -and $overallStatus -eq 'COMPLETED') {
         $overallStatus = 'CANCELLED'
@@ -2080,7 +2087,7 @@ finally {
         if (-not $stopReason) { $stopReason = "Run cancelled: not all 4 passes completed cleanly (pass set: $($Passes -join ','))" }
     }
     if ($overallStatus -ne 'COMPLETED' -and -not $failureKind) { $failureKind = 'CANCELLED' }
-    $isPublishable = ($overallStatus -eq 'COMPLETED' -and $allFourCompleted)
+    $isPublishable = ($overallStatus -eq 'COMPLETED' -and $held -and $allFourCompleted)
 
     # 2. Windows Event Log TDR & Crash Forensics
     $querySince = $runStartedUtc.AddSeconds(-10).ToLocalTime()

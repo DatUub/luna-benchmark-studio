@@ -5227,7 +5227,9 @@ exit 0
         assert!(runner.contains("menuFallbackKeys"), "runner must rotate Enter/Space menu entry taps");
         assert!(runner.contains("Invoke-WorkbenchScrub"), "runner must scrub before delivery");
         assert!(runner.contains("FAIRBENCH_SCRUB_FAILED"), "runner must fail closed on scrub errors");
-        assert!(runner.contains("PARITY_WARN"), "runner must retain Luna report-only parity messaging");
+        assert!(runner.contains("PARITY_FAILED"), "runner must cancel on console parity mismatch");
+        assert!(!runner.contains("PARITY_WARN"), "runner must not continue report-only on parity mismatch");
+        assert!(runner.contains("Enable-PassSettingsStorageWrite"), "runner must fix settings storage permissions");
         let cli = kit.join("activity-workbench-cli.exe");
         let bytes = fs::read(&cli).expect("bundled activity-workbench-cli.exe must exist");
         assert!(bytes.len() > 1_000_000, "bundled scrub CLI looks truncated");
