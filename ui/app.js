@@ -86,7 +86,10 @@
         await refreshState();
         if (payload.ok) {
           if (payload.zip) showRunCard(payload.zip);
-          toast("Run completed: results updated");
+          const liveReceipt = state.latestGateReceipt || {};
+          const gateOverall = String(liveReceipt.overall || "").toUpperCase();
+          const warningRun = gateOverall === "REJECT" || gateOverall === "HOLD" || liveReceipt.consoleValuesHeld === false;
+          toast(warningRun ? "Run completed with warnings - results ZIP saved" : "Run completed: results updated");
         } else if (payload.cancelled) {
           toast("Run cancelled: failed run logged");
         } else {
