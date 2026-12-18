@@ -183,6 +183,10 @@ public static class FairBenchWin {
     [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint code, uint type);
     [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, uint data, UIntPtr extra);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
 }
 '@
 }
@@ -738,6 +742,25 @@ function Focus-Window($procObj) {
         $h = $procObj.MainWindowHandle
         if ($h -eq [IntPtr]::Zero -or [FairBenchWin]::IsIconic($h)) { return $false }
         for ($attempt = 0; $attempt -lt 3; $attempt++) {
+            if ([FairBenchWin]::GetForegroundWindow() -eq $h) { return $true }
+            # Attach to the foreground thread first: a background runner has no foreground
+            # allowance, so SetForegroundWindow alone is refused and keys never reach the
+            # game. Attaching shares the foreground thread's input queue for the call.
+            $curTid = [FairBenchWin]::GetCurrentThreadId()
+            $fgHwnd = [FairBenchWin]::GetForegroundWindow()
+            $fgPid = [uint32]0
+            $fgTid = [FairBenchWin]::GetWindowThreadProcessId($fgHwnd, [ref]$fgPid)
+            $attached = $false
+            try {
+                if ($fgTid -ne 0 -and $fgTid -ne $curTid) {
+                    $attached = [FairBenchWin]::AttachThreadInput($curTid, $fgTid, $true)
+                }
+                [void][FairBenchWin]::BringWindowToTop($h)
+                [void][FairBenchWin]::SetForegroundWindow($h)
+            } catch { } finally {
+                if ($attached) { [void][FairBenchWin]::AttachThreadInput($curTid, $fgTid, $false) }
+            }
+            Start-Sleep -Milliseconds 150
             if ([FairBenchWin]::GetForegroundWindow() -eq $h) { return $true }
             # Realistic Alt hold (>=60 ms) so Windows allows foreground handoff, then verify target hwnd.
             [FairBenchWin]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
@@ -1453,6 +1476,8 @@ try {
         $lastTelemetryVram = -1
         $winProc = $null
         $nextEnterUtc = ([DateTime]::UtcNow).AddSeconds(12)
+        $menuFallbackKeys = @([byte]0x0D, [byte]0x20)
+        $menuFallbackIndex = 0
         $nextMenuDismissSec = 10.0
         $menuDismissIndex = 0
         $wDown = $false
@@ -1594,7 +1619,15 @@ try {
                         $nextMenuDismissSec = $elapsedSec + 2
                     }
                 } elseif (-not $NoInput -and $nowUtc -ge $nextEnterUtc -and $draws -ge 0 -and $draws -lt 50) {
-                    if (Focus-Window $winProc) { Send-KeyTap 0x0D 120 }
+                    # Built-in menu entry rotates Enter and Space: builds run with the bench
+                    # bindings file confirm on Enter (A=Enter), while builds on their own
+                    # default keybinds confirm on Space (keycaps menu state A=Space).
+                    $entryVk = $menuFallbackKeys[$menuFallbackIndex % $menuFallbackKeys.Count]
+                    if (Focus-Window $winProc) {
+                        Send-KeyTap $entryVk 120
+                        Write-Host ("  Menu entry: sent vk=0x{0:X2}" -f [int]$entryVk) -ForegroundColor DarkGray
+                    }
+                    $menuFallbackIndex++
                     $nextEnterUtc = $nowUtc.AddSeconds(8)
                 }
             } else {
