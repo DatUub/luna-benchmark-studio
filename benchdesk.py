@@ -22,8 +22,6 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import NamedTuple
 
 import bench_core as core
-from bench_art import AssetSheet, VICE_LOGO_STOPS, gradient_logo, sunset_foreground, sway_palms
-from bench_nebula import nebula_beacon
 from bench_scroll import SmoothScrolling
 
 @dataclass(frozen=True)
@@ -72,7 +70,6 @@ class Theme:
 DEFAULT_THEME = "Lunar Dark"
 LUNAR_THEME = "Lunar Studio"
 MACABRE_THEME = "Crimson Macabre"
-NEBULA_LOGO_STOPS = ((0, "#8B7CF6"), (.52, "#2DD4BF"), (1, "#C9D6E8"))
 NAV_TABS = {
     "Workspace": ("Home", "home"),
     "Builds": ("Builds", "builds"),
@@ -213,177 +210,6 @@ def build_diagnostic(error, job_log, candidates):
     return BuildFailure(str(error)[:480], fallback)
 
 
-class NebulaSurfaces:
-    """Coordinate static backdrop slices with the settled Tk layout."""
-
-    def __init__(self, studio):
-        self.studio = studio
-        self.timer = None
-        self.cards = ()
-        self.sidebar_size = None
-        self._drawn_page = None
-
-    def cancel(self):
-        if self.timer is not None:
-            self.studio.after_cancel(self.timer)
-            self.timer = None
-
-    def schedule(self):
-        if self.studio.nebula:
-            self.cancel()
-            self.timer = self.studio.after(55, self.draw)
-
-    def watch(self, widget, *, moves=False):
-        geometry = None
-
-        def configured(event):
-            nonlocal geometry
-            size = event.width, event.height
-            if moves:
-                size += event.x, event.y
-            if size != geometry:
-                geometry = size
-                self.schedule()
-
-        widget.bind("<Configure>", configured, add="+")
-
-    @staticmethod
-    def box(widget, origin, offset=(0, 0)):
-        x = widget.winfo_rootx() - origin.winfo_rootx() + offset[0]
-        y = widget.winfo_rooty() - origin.winfo_rooty() + offset[1]
-        return x, y, x + widget.winfo_width(), y + widget.winfo_height()
-
-    def draw(self):
-        self.timer = None
-        app = self.studio
-        if not app.nebula or not app.winfo_viewable():
-            return
-        width, height = app.winfo_width(), app.winfo_height()
-        sidebar_size = width, app.sidebar.winfo_height()
-        canvas, hero = app.home_canvas, app.hero
-        if canvas is None and sidebar_size == self.sidebar_size and self._drawn_page == app.page:
-            return
-        p = app.palette
-        body = app.body
-        if canvas is not None:
-            offset = self.box(canvas, app)[:2]
-            hero_box = self.box(hero, body, offset)
-            scene_bottom = offset[1] + body.winfo_height()
-        else:
-            left = app.sidebar.winfo_width() + 25
-            hero_box = left, 20, max(left + 1, width - 25), 20 + app.theme.layout.hero_height
-            scene_bottom = height
-        size = ((width + 15) // 16 * 16, (max(1120, height, scene_bottom) + 15) // 16 * 16)
-        if not app.art.prepare_nebula(size, hero_box, p.bg, p.panel):
-            if hero is not None:
-                self.hero_picture(hero, None)
-            return
-
-        self.paint_panel(app.sidebar, app, (0, 0), p.side)
-        self.sidebar_size = sidebar_size
-        self._drawn_page = app.page
-        if canvas is None:
-            # Builds/Results/Settings: backdrop behind the body plus glass slices
-            # on every top-level card/toolbar surface, so transparency reads on
-            # every scene, not just Home.
-            self.paint_image(body, self.box(body, app, (0, 0)))
-            for frame, base in self._surface_frames(body):
-                self.paint_panel(frame, app, (0, 0), base)
-            for frame, base in self._surface_frames(app.main, skip=body):
-                self.paint_panel(frame, app, (0, 0), base)
-            return
-        self.paint_image(body, self.box(body, body, offset))
-        for card in self.cards:
-            self.paint_panel(card, body, offset, p.panel)
-        canvas.delete("nebula_floor")
-        bottom = body.winfo_height()
-        if bottom < canvas.winfo_height():
-            x, y = offset
-            canvas.nebula_floor = app.art.nebula_photo(
-                (x, y + bottom, x + canvas.winfo_width(), y + canvas.winfo_height()))
-            canvas.create_image(0, bottom, image=canvas.nebula_floor, anchor="nw", tags="nebula_floor")
-        else:
-            canvas.nebula_floor = None
-        self.hero_picture(hero, hero_box)
-
-    def _surface_frames(self, root, skip=None):
-        found = []
-
-        def visit(widget):
-            for child in widget.winfo_children():
-                if child is skip or not child.winfo_manager():
-                    continue
-                if isinstance(child, tk.Frame) and child.cget("bg") in (self.studio.palette.panel, self.studio.palette.bg):
-                    found.append((child, child.cget("bg")))
-                elif isinstance(child, tk.Frame):
-                    visit(child)
-
-        visit(root)
-        return found
-
-    def paint_panel(self, panel, origin, offset, base):
-        box = self.box(panel, origin, offset)
-        self.paint_image(panel, box, glass=True)
-        plate = getattr(panel, "nebula_plate", None)
-        for child in panel.winfo_children():
-            if child is plate or not child.winfo_manager():
-                continue
-            if isinstance(child, tk.Frame) and child.cget("bg") == base:
-                # Navigation rows already carry solid, independently styled controls.
-                if panel is not self.studio.sidebar:
-                    self.paint_panel(child, origin, offset, base)
-            elif isinstance(child, (tk.Label, ttk.Checkbutton)):
-                self.sample_widget(child, origin, offset)
-            elif child is getattr(self.studio, "nebula_logo", None):
-                child.nebula_picture = self.studio.art.nebula_photo(self.box(child, origin, offset), glass=True)
-                child.itemconfigure("plate", image=child.nebula_picture)
-
-    def sample_widget(self, widget, origin, offset):
-        left, top, right, bottom = self.box(widget, origin, offset)
-        color = self.studio.art.nebula_color((left + right) // 2, (top + bottom) // 2)
-        if isinstance(widget, ttk.Checkbutton):
-            self.studio.style.configure("Nebula.TCheckbutton", background=color)
-            widget.configure(style="Nebula.TCheckbutton")
-        else:
-            widget.configure(bg=color)
-
-    def paint_image(self, widget, box, *, glass=False):
-        inset = int(widget.cget("highlightthickness"))
-        left, top, right, bottom = box
-        inner = left + inset, top + inset, right - inset, bottom - inset
-        if inner[2] <= inner[0] or inner[3] <= inner[1]:
-            return
-        plate = getattr(widget, "nebula_plate", None)
-        if plate is None or not plate.winfo_exists():
-            plate = widget.nebula_plate = tk.Label(widget, bd=0, highlightthickness=0)
-            plate.lower()
-        plate.picture = self.studio.art.nebula_photo(inner, glass=glass)
-        plate.configure(image=plate.picture)
-        plate.place(x=inset, y=inset, width=inner[2] - inner[0], height=inner[3] - inner[1], bordermode="ignore")
-
-    def hero_picture(self, hero, box):
-        app = self.studio
-        hero.delete("art", "beacon", "station_label")
-        hero.beacon_lit = False
-        if box is None:
-            size = (max(16, round(hero.winfo_width() * .82 / 16) * 16), max(1, hero.winfo_height() - 2))
-            hero.picture = app.art.photo("hero", size, background=app.palette.field)
-            item = hero.create_image(hero.winfo_width() - 1, hero.winfo_height() / 2,
-                                     anchor="e", image=hero.picture, tags="art")
-        else:
-            left, top, right, bottom = box
-            hero.picture = app.art.nebula_photo((left + 1, top + 1, right - 1, bottom - 1))
-            item = hero.create_image(1, 1, anchor="nw", image=hero.picture, tags="art")
-            x, y, scale = nebula_beacon(box)
-            x, y = x - left, y - top
-            radius = 6 * scale
-            hero.create_oval(x - radius, y - radius, x + radius, y + radius, outline=app.palette.accent,
-                             state="hidden", tags="beacon")
-            hero.create_text(x - 70 * scale, y + 16 * scale, text="ORB-01", anchor="e", fill=app.palette.text,
-                             font=app.font(7, "bold"), tags="station_label")
-        hero.tag_lower(item)
-
-
 class SidebarDropdown(tk.Menubutton):
     """Reliable menu dropdown used in the sidebar (native menus always open)."""
 
@@ -465,9 +291,6 @@ class Studio(tk.Tk):
         self.title(f"LUNA Benchmark Studio {core.APP_VERSION}")
         self.geometry("1210x790")
         self.minsize(980, 720)
-        self.art = AssetSheet(core.APP / "assets" / "luna-asset-sheet.png")
-        self.window_icon = self.art.photo("desktop", (64, 64))
-        self.iconphoto(True, self.window_icon)
         self.state = self.load_library()
         for item in self.state.get("projects", []):
             if isinstance(item, dict):
@@ -482,7 +305,6 @@ class Studio(tk.Tk):
         self.default_trough = self.style.lookup(".", "troughcolor")
         self.default_check = self.style.lookup("TCheckbutton", "indicatorbackground")
         self.default_check_map = self.style.map("TCheckbutton", "indicatorbackground")
-        self._logo_cache = {}
         self.configure_theme()
         self.job = None
         self.activity_zip_project = None
@@ -549,20 +371,17 @@ class Studio(tk.Tk):
         self.macabre_candle = None
         self.macabre_sigil = None
         self.macabre_run_paint = None
-        self.nebula_surfaces = NebulaSurfaces(self)
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.status = tk.StringVar(value="Ready")
         self.sidebar = tk.Frame(self, pady=20, highlightthickness=1)
         self.sidebar.pack(side="left", fill="y")
         self.sidebar.pack_propagate(False)
-        self.nebula_surfaces.watch(self.sidebar)
         self.build_sidebar()
         self.right = tk.Frame(self, bg=self.palette.bg)
         self.right.pack(side="left", fill="both", expand=True)
         self.update_banner = tk.Frame(self.right, bg=self.palette.bg)
         self.main = tk.Frame(self.right, bg=self.palette.bg, padx=25, pady=20)
         self.main.pack(side="top", fill="both", expand=True)
-        self.nebula_surfaces.watch(self.main, moves=True)
         self.show("Workspace")
         self.bind("<FocusIn>", self.reveal_home_focus, add="+")
         self.bind("<Map>", self.window_visibility, add="+")
@@ -585,14 +404,9 @@ class Studio(tk.Tk):
         return self.theme.palette
 
     # The stacked layout shares sizing, typography and solid action button metrics.
-    # Nebula selects its own artwork independently of these layout metrics.
     @property
     def roomy(self):
         return self.theme.layout.home_layout == "stacked"
-
-    @property
-    def nebula(self):
-        return self.theme is THEMES[LUNAR_THEME]
 
     @property
     def macabre(self):
@@ -645,7 +459,6 @@ class Studio(tk.Tk):
 
     def build_sidebar(self):
         layout = self.theme.layout
-        self.nebula_surfaces.sidebar_size = None
         for child in self.sidebar.winfo_children():
             child.destroy()
         self.macabre_candle = None
@@ -653,19 +466,9 @@ class Studio(tk.Tk):
                                highlightbackground=self.palette.line)
         if self.macabre:
             self.macabre_plate(self.sidebar, corner_size=35)
-        try:
-            self.logo_image = self.logo()
-        except Exception:
-            self.logo_image = tk.PhotoImage(width=1, height=1)
-            self.logo_image.transparency_set(0, 0)
-        self.nebula_logo = None
-        if self.nebula:
-            logo = self.nebula_logo = tk.Canvas(self.sidebar, width=layout.logo_size, height=layout.logo_size,
-                                                bg=self.palette.side, highlightthickness=0)
-            logo.create_image(0, 0, anchor="nw", tags="plate")
-            logo.create_image(layout.logo_size / 2, layout.logo_size / 2, image=self.logo_image)
-        else:
-            logo = tk.Label(self.sidebar, image=self.logo_image, bg=self.palette.side, bd=0)
+        self.logo_image = None
+        logo = tk.Label(self.sidebar, text="LUNA", bg=self.palette.side, fg=self.palette.text, bd=0,
+                        font=self.font(16, "bold"), anchor="center")
         logo.pack(pady=(1, 12))
         divider = self.macabre_icon(self.sidebar, "divider", (161, 18)) if self.macabre else None
         if divider:
@@ -673,7 +476,6 @@ class Studio(tk.Tk):
         else:
             self.separator(self.sidebar).pack(fill="x", pady=(0, 12))
         self.nav = {}
-        self.nav_art = {}
         for name, (caption, glyph) in NAV_TABS.items():
             if self.macabre:
                 caption = MACABRE_TAB_CAPTIONS.get(name, caption)
@@ -682,14 +484,8 @@ class Studio(tk.Tk):
             row.pack(fill="x", pady=3)
             indicator = tk.Frame(row, width=3, bg=self.palette.side)
             indicator.pack(side="left", fill="y")
-            size = 18 + layout.font_delta
-            sprite = self.art.macabre_sprite(glyph, (size, size)) if self.macabre else None
-            self.nav_art[name] = (sprite, sprite) if sprite else tuple(
-                self.art.photo(glyph, (size, size), tint=color, recolor=True)
-                for color in (self.palette.muted, self.palette.accent))
             button = self.button(row, f"  {caption}", lambda name=name: self.show(name))
-            button.configure(anchor="w", image=self.nav_art[name][0], compound="left", padx=10,
-                             pady=7 + layout.font_delta)
+            button.configure(anchor="w", padx=10, pady=7 + layout.font_delta)
             button.pack(side="left", fill="x", expand=True)
             button.bind("<Enter>", lambda _, tab=name: self.style_navigation_tab(tab, hover=True))
             button.bind("<Leave>", lambda _, tab=name: self.style_navigation_tab(tab))
@@ -748,27 +544,10 @@ class Studio(tk.Tk):
         self.update_projects()
 
     def macabre_icon(self, parent, sprite, size):
-        picture = self.art.macabre_sprite(sprite, size)
-        if picture is None:
-            return None
-        label = tk.Label(parent, image=picture, bg=parent.cget("bg"), bd=0, highlightthickness=0)
-        label.picture = picture
-        label.sprite_size = size
-        return label
+        return None
 
     def macabre_animation(self, now=None):
-        active = bool(self.job or self.update_scan)
-        for label, sprite, frame in (
-            (self.macabre_candle, "candle", 0 if now is None else int(now * 9) % 10),
-            (self.macabre_sigil, "sigil", 0 if not active or now is None else 1 + int(now * 12) % 9),
-        ):
-            if label and label.winfo_viewable():
-                picture = self.art.macabre_sprite(sprite, label.sprite_size, frame)
-                if picture and picture != label.picture:
-                    label.picture = picture
-                    label.configure(image=picture)
-        if self.macabre_run_paint:
-            self.macabre_run_paint(now)
+        return
 
     def navigate_tab(self, current, offset):
         pages = tuple(NAV_TABS)
@@ -789,12 +568,11 @@ class Studio(tk.Tk):
         splash.title("LUNA Benchmark Studio Startup")
         splash.overrideredirect(True)
         splash.attributes("-topmost", True)
-        picture = self.art.photo("splash", (407, 210))
-        splash_width = picture.width()
+        splash_width, splash_height = 420, 104
         x = (self.winfo_screenwidth() - splash_width) // 2
-        y = (self.winfo_screenheight() - picture.height()) // 2
-        splash.geometry(f"+{x}+{y}")
-        tk.Label(splash, image=picture, bg=self.palette.panel, bd=0).pack(fill="x")
+        y = (self.winfo_screenheight() - splash_height) // 2
+        splash.geometry(f"{splash_width}x{splash_height}+{x}+{y}")
+        self.label(splash, "LUNA Benchmark Studio", 14, self.palette.text, True).pack(anchor="w", padx=14, pady=(12, 0))
         self.label(splash, "Loading bench kits…", 11, self.palette.text).pack(anchor="w", padx=14, pady=9)
         meter = self.make_meter(splash)
         meter.pack(fill="x", padx=14, pady=(0, 13))
@@ -861,8 +639,6 @@ class Studio(tk.Tk):
     def window_visibility(self, event):
         if event.widget == self:
             self.sync_motion()
-            if self.nebula and self.winfo_viewable():
-                self.nebula_surfaces.schedule()
 
     def sync_motion(self):
         allowed = self.moving_allowed()
@@ -923,76 +699,13 @@ class Studio(tk.Tk):
         if self.macabre and selected:
             edge = blend_color(p.line, "#D18B65", amount * .78)
         button.configure(bg=fill, fg=p.text if selected else p.muted, highlightbackground=fill,
-                         activebackground=p.select, activeforeground=p.text, image=self.nav_art[name][selected],
+                         activebackground=p.select, activeforeground=p.text,
                          font=self.font(10, "bold" if selected else "normal"))
         indicator.configure(bg=blend_color(base, p.accent, amount) if selected else fill)
         row.configure(highlightbackground=edge)
 
     def paint_hero(self, elapsed, moving=True):
-        hero = self.hero
-        if self.nebula:
-            lit = moving and elapsed % 2.4 < .35
-            if lit != hero.beacon_lit:
-                hero.itemconfigure("beacon", state="normal" if lit else "hidden")
-                hero.beacon_lit = lit
-            return
-        if not hero.find_withtag("art") or (not moving and not hero.motion_active):
-            return
-        hero.motion_active = moving
-        if self.roomy:
-            sway_palms(hero, elapsed if moving else None)
-            return
-        width, height = hero.winfo_width(), hero.winfo_height()
-        if self.macabre:
-            position = min(width - 28, 27 + width * .32)
-            color = blend_color(self.palette.line, self.palette.accent,
-                                .55 + .31 * math.sin(elapsed * math.tau / 4) if moving else .55)
-            hero.itemconfigure("ornament_line", fill=color)
-            hero.coords("ornament_line", 27, height - 45, position, height - 45)
-            return
-        shift = 7 * math.sin(elapsed * math.tau / 9) if moving else 0
-        slide = 24 * (1 - min(1, elapsed / .50)) ** 3 if moving else 0
-        hero.coords("art", width - 1 + slide, height / 2 + shift)
-        hero.itemconfigure("glint", state="normal" if moving else "hidden")
-        if moving:
-            start = width * (.48 + .46 * ((elapsed % 4.6) / 4.6))
-            hero.coords("glint", start, height - 3, min(width - 2, start + 54), height - 3)
-
-    def logo(self):
-        # The supplied artwork is monochrome. Render its luminance as opacity so the
-        # original mark, including its antialiased edges, sits directly on the sidebar.
-        asset = core.APP / "assets" / "luna-logo.png"
-        if self.macabre:
-            size = self.theme.layout.logo_size
-            try:
-                return self.art.photo("macabre_crest", (size, size))
-            except OSError:
-                pass
-        if self.roomy:
-            try:
-                stops = NEBULA_LOGO_STOPS if self.nebula else VICE_LOGO_STOPS
-                key = (stops, self.theme.layout.logo_size)
-                if key not in self._logo_cache:
-                    self._logo_cache[key] = gradient_logo(asset, self.theme.layout.logo_size, stops)
-                return self._logo_cache[key]
-            except Exception:
-                pass  # fall through to the monochrome rendering below
-        try:
-            from PIL import Image, ImageTk
-        except ImportError:
-            source = tk.PhotoImage(file=asset)
-            icon = source.subsample(max(1, round(max(source.width(), source.height()) / 140)))
-            for y in range(icon.height()):
-                for x in range(icon.width()):
-                    if max(icon.get(x, y)) < 30:
-                        icon.transparency_set(x, y, True)
-            return icon
-        with Image.open(asset) as original:
-            opacity = original.convert("L")
-            opacity.thumbnail((140, 140), Image.Resampling.LANCZOS)
-        artwork = Image.new("RGBA", opacity.size, self.palette.text)
-        artwork.putalpha(opacity.point(lambda value: 0 if value <= 12 else value))
-        return ImageTk.PhotoImage(artwork)
+        return
 
     def separator(self, parent):
         return tk.Frame(parent, height=1, bg=self.palette.line)
@@ -1027,8 +740,7 @@ class Studio(tk.Tk):
                              activeforeground=self.palette.action_text,
                              activebackground=self.palette.action_pressed,
                              disabledforeground=self.palette.disabled, relief="flat", bd=0,
-                             highlightthickness=2, highlightbackground=(
-                                 self.palette.action_solid if self.nebula else self.palette.accent),
+                             highlightthickness=2, highlightbackground=self.palette.accent,
                              highlightcolor=self.palette.accent, takefocus=True,
                              font=self.font(14 if action_style == "Run" else 10, "bold"),
                              padx=14, pady=13 if action_style == "Run" else 7 + self.theme.layout.font_delta)
@@ -1137,10 +849,8 @@ class Studio(tk.Tk):
             raise
 
         def rebuild(theme):
-            self.nebula_surfaces.cancel()
             self.theme = theme
             self.configure_theme()
-            self.art.clear_cache()
             self.build_sidebar()
             for widget in (self.right, self.main, self.update_banner):
                 widget.configure(bg=self.palette.bg)
@@ -1249,7 +959,6 @@ class Studio(tk.Tk):
         self.destroy()
 
     def destroy(self):
-        self.nebula_surfaces.cancel()
         for name in ("motion_timer", "poll_timer", "hardware_timer", "app_update_timer"):
             timer = getattr(self, name, None)
             if timer is not None:
@@ -1262,8 +971,6 @@ class Studio(tk.Tk):
             self.save()
         self.fields.clear()
         self.field_values.clear()
-        self.nebula_surfaces.cancel()
-        self.nebula_surfaces.cards = ()
         self.hero = None
         self.transfer_card = None
         self.macabre_sigil = None
@@ -1276,8 +983,7 @@ class Studio(tk.Tk):
             page = "Workspace"
         animate_nav = page != self.page and self.moving_allowed()
         self.page = page
-        nebula_home = self.nebula and page == "Workspace" and have_projects
-        self.main.configure(padx=0 if nebula_home else 25, pady=0 if nebula_home else 20)
+        self.main.configure(padx=25, pady=20)
         self.nav_started = time.monotonic() if animate_nav else None
         for name in self.nav:
             self.style_navigation_tab(name, amount=0 if name == page and animate_nav else 1)
@@ -1296,10 +1002,6 @@ class Studio(tk.Tk):
             return
         if page == "Workspace" and (self.roomy or self.macabre):
             self.home_canvas, self.body = self.scroll_area(self.body, self.palette.bg, hide_when_full=True)
-            if nebula_home:
-                self.body.configure(padx=25, pady=20)
-                self.nebula_surfaces.watch(self.home_canvas)
-                self.nebula_surfaces.watch(self.body)
         if self.macabre and page in ("Results", "Settings"):
             self.detail_canvas, self.body = self.scroll_area(self.body, self.palette.bg, hide_when_full=True)
         render_page = {"Workspace": self.workspace, "Builds": lambda: self.builds(scan=not restyle),
@@ -1309,18 +1011,11 @@ class Studio(tk.Tk):
         else:
             self.safely(render_page)
         self.sync_motion()
-        self.nebula_surfaces.schedule()
 
     def page_header(self, page):
         title, glyph = NAV_TABS[page]
         header = self.card(self.main, engraved=not self.macabre)
         header.pack(fill="x", pady=(0, 12))
-        icon = tk.Label(header, bg=self.palette.panel, bd=0)
-        size = 31 if self.macabre else 23
-        sprite = self.art.macabre_sprite(glyph, (size, size)) if self.macabre else None
-        icon.picture = sprite or self.art.photo(glyph, (size, size), tint=self.palette.accent, recolor=True)
-        icon.configure(image=icon.picture)
-        icon.pack(side="left", padx=(0, 10))
         captions = tk.Frame(header, bg=self.palette.panel) if self.macabre else header
         if self.macabre:
             captions.pack(side="left", fill="x", expand=True)
@@ -1356,86 +1051,10 @@ class Studio(tk.Tk):
         return panel
 
     def macabre_plate(self, panel, *, corner_size=35, lit=False):
-        plate = tk.Label(panel, bg=panel.cget("bg"), bd=0, highlightthickness=0)
-        plate.place(x=0, y=0, relwidth=1, relheight=1, bordermode="ignore")
-        plate.lower()
-        last_size = None
-
-        def refresh():
-            nonlocal last_size
-            if not panel.winfo_exists() or not plate.winfo_exists():
-                return
-            size = panel.winfo_width(), panel.winfo_height()
-            if size == last_size:
-                return
-            last_size = size
-            try:
-                plate.picture = self.art.macabre_frame(size, panel.cget("bg"), corner_size=corner_size, lit=lit)
-            except OSError:
-                return
-            if plate.picture:
-                plate.configure(image=plate.picture)
-
-        binding = panel.bind("<Configure>", lambda event: refresh() if event.widget is panel else None, add="+")
-        def unbind_plate(_):
-            if panel.winfo_exists():
-                panel.unbind("<Configure>", binding)
-        plate.bind("<Destroy>", unbind_plate, add="+")
-        panel.after_idle(refresh)
+        return
 
     def macabre_run_button(self, button):
-        last_style = None
-        entered = None
-        pressed = False
-
-        def paint(now=None):
-            nonlocal last_style
-            size = button.winfo_width() - 2, button.winfo_height() - 2
-            if pressed:
-                frame = 2
-            elif entered is None:
-                frame = 0
-            elif now is not None and .10 <= now - entered < .35:
-                frame = 3 if now - entered < .22 else 4
-            else:
-                frame = 1
-            style = size, frame
-            if style == last_style or min(size) < 14:
-                return
-            last_style = style
-            picture = self.art.macabre_sprite("run", size, frame)
-            if picture:
-                button.picture = picture
-                button.configure(image=picture, compound="none")
-                return
-            try:
-                button.picture = self.art.macabre_frame(size, "#87392E" if frame else "#5C211C",
-                                                        corner_size=24, lit=True)
-            except OSError:
-                return
-            if button.picture:
-                button.configure(image=button.picture, compound="center")
-
-        def pointer(inside):
-            nonlocal entered, pressed
-            entered = time.monotonic() if inside else None
-            if not inside:
-                pressed = False
-            paint()
-
-        def press(down):
-            nonlocal pressed
-            pressed = down
-            paint()
-
-        self.macabre_run_paint = paint
-        button.bind("<Configure>", lambda _: paint(), add="+")
-        button.bind("<Enter>", lambda _: pointer(True), add="+")
-        button.bind("<Leave>", lambda _: pointer(False), add="+")
-        button.bind("<ButtonPress-1>", lambda _: press(True), add="+")
-        button.bind("<ButtonRelease-1>", lambda _: press(False), add="+")
-        button.bind("<KeyPress-space>", lambda _: press(True), add="+")
-        button.bind("<KeyRelease-space>", lambda _: press(False), add="+")
+        return
 
     def field(self, parent, label, key, picker=None, options=None, label_width=21, *, stacked=False):
         row = tk.Frame(parent, bg=self.palette.panel)
@@ -1914,88 +1533,27 @@ class Studio(tk.Tk):
         hero = tk.Canvas(self.body, height=self.theme.layout.hero_height, bg=self.palette.field, highlightthickness=1,
                          highlightbackground=self.palette.line)
         self.hero = hero
-        hero.beacon_lit = False
         self.hero_started = time.monotonic()
         hero.pack(fill="x", pady=(0, 13))
 
         def draw_hero(event):
-            if self.nebula:
-                hero.delete("caption")
-                title = hero.create_text(26, 58, anchor="w", text="LUNA Benchmark", fill=self.palette.text,
-                                         font=self.font(30, "bold"), tags="caption")
-                edge = hero.bbox(title)[2] + 20
-                hero.create_text(28, 103, anchor="w", text=self.project["name"], fill=self.palette.muted,
-                                 width=max(1, edge - 28), font=self.font(12), tags="caption")
-                return
-            if getattr(hero, "drawn_size", None) == (event.width, event.height) and hero.find_withtag("art"):
+            if getattr(hero, "drawn_size", None) == (event.width, event.height):
                 return
             hero.drawn_size = (event.width, event.height)
             hero.delete("all")
             hero.motion_active = False
+            font = self.heading_font(29) if self.macabre else self.font(30, "bold")
+            hero.create_text(26, 58, anchor="w", text="LUNA Benchmark", fill=self.palette.text, font=font)
+            hero.create_text(28, 103 if self.roomy else 92, anchor="w", text=self.project["name"],
+                             fill=self.palette.muted, font=self.font(12))
             if self.macabre:
-                width, height = event.width, event.height
-                art_width = min(width, round(height * 4.8))
-                size = (max(1, art_width), max(1, height))
-                try:
-                    hero.picture = self.art.photo("crimson_macabre", size, background=self.palette.field)
-                    hero.create_image(width - 1, height / 2, image=hero.picture, anchor="e", tags="art")
-                    hero.moulding = self.art.macabre_frame((width - 2, height - 2), self.palette.field,
-                                                          corner_size=44, textured=False)
-                    if hero.moulding:
-                        hero.create_image(1, 1, anchor="nw", image=hero.moulding)
-                except OSError:
-                    hero.picture = None
-                hero.create_text(35, height * .40, anchor="w", text="LUNA Benchmark",
-                                 fill=self.palette.text, font=self.heading_font(29))
-                hero.create_text(36, height * .62, anchor="w", text=self.project["name"],
-                                 fill=self.palette.muted, width=max(80, round(width * .46) - 36),
-                                 font=self.font(11))
-                hero.create_line(35, height - 45, 35 + width * .32, height - 45,
+                hero.create_line(35, event.height - 45, 35 + event.width * .32, event.height - 45,
                                  fill=self.palette.line, tags="ornament_line")
-            elif self.roomy:
-                size = (max(16, round(event.width * .82 / 16) * 16), max(1, event.height))
-                if getattr(hero, "art_size", None) != size:
-                    try:
-                        hero.picture = self.art.photo("lunar_orbit", size, background=self.palette.field)
-                        hero.art_size = size
-                    except Exception:
-                        hero.picture = None
-                if hero.picture is not None:
-                    hero.create_image(event.width - 1, event.height / 2, image=hero.picture, anchor="e", tags="art")
-                title = hero.create_text(26, 58, anchor="w", text="LUNA Benchmark", fill=self.palette.text,
-                                         font=self.font(30, "bold"), tags="caption")
-                title_box = hero.bbox(title)
-                edge = (title_box[2] if title_box else event.width * .6) + 20
-                hero.create_text(28, 103, anchor="w", text=self.project["name"], fill=self.palette.muted,
-                                 width=max(1, edge - 28), font=self.font(12), tags="caption")
-                sunset_foreground(hero, event.width, event.height, edge, self.palette.accent)
-                hero.tag_raise("caption")
-            else:
-                size = (max(16, round(event.width * .69 / 16) * 16), max(1, event.height + 16))
-                if getattr(hero, "art_size", None) != size:
-                    try:
-                        hero.picture = self.art.photo("hero", size, background=self.palette.field)
-                        hero.art_size = size
-                    except Exception:
-                        hero.picture = None
-                if hero.picture is not None:
-                    hero.create_image(event.width - 1, event.height / 2, image=hero.picture, anchor="e", tags="art")
-                hero.create_line(0, 0, 0, 0, fill=self.palette.accent, state="hidden", tags="glint")
-                hero.create_text(26, 57, anchor="w", text="LUNA Benchmark", fill=self.palette.text,
-                                  font=self.font(30, "bold"))
-                hero.create_text(28, 92, anchor="w", text=self.project["name"], fill=self.palette.muted,
-                                  font=self.font(12))
-            if self.moving_allowed():
-                self.paint_hero(time.monotonic() - self.hero_started)
             self.sync_motion()
 
         hero.bind("<Configure>", draw_hero)
-        if self.nebula:
-            # Pack the three glass cards directly against the scrollable scene.
-            upper = self.body
-        else:
-            upper = tk.Frame(self.body, bg=self.palette.bg)
-            upper.pack(fill="x", pady=(0, 13))
+        upper = tk.Frame(self.body, bg=self.palette.bg)
+        upper.pack(fill="x", pady=(0, 13))
         specs = self.card(upper, "System specs")
         if not self.roomy:
             upper.grid_columnconfigure(0, weight=3 if self.macabre else 2, uniform="overview")
@@ -2012,10 +1570,7 @@ class Studio(tk.Tk):
             category.pack(side="left", anchor="n", padx=(0, 5))
             value = self.hardware.get(name, "Unavailable") if self.hardware is not None else "Detecting…"
             widget = self.label(line, value, 10, self.palette.text, True)
-            if self.nebula:
-                widget.pack(side="left")
-            else:
-                widget.pack(side="left", fill="x", expand=True)
+            widget.pack(side="left", fill="x", expand=True)
             line.bind("<Configure>", lambda event, label=widget, key=category:
                       label.configure(wraplength=max(70, event.width - key.winfo_reqwidth() - 5)))
             self.hardware_labels[name] = widget
@@ -2025,7 +1580,7 @@ class Studio(tk.Tk):
         controls = self.card(upper, "Benchmark control" if self.macabre else None)
         if self.roomy:
             controls.pack(fill="x", pady=(0, 13))
-            specs.pack(fill="x", pady=(0, 13) if self.nebula else 0)
+            specs.pack(fill="x", pady=0)
         else:
             controls.grid(row=0, column=1, sticky="nsew", padx=(7, 0))
         primary_host = controls
@@ -2143,10 +1698,6 @@ class Studio(tk.Tk):
                 self.button(actions, "Browse review list",
                             lambda: self.open_add_source_dialog(focus_review=True)).pack(side="left", padx=(8, 0))
                 self.button(actions, "Add source to builds", self.add_source).pack(side="left", padx=(8, 0))
-        if self.nebula:
-            self.nebula_surfaces.cards = controls, specs, inputs
-            for card in self.nebula_surfaces.cards:
-                self.nebula_surfaces.watch(card)
 
     def toggle_project_setup(self):
         configured = bool((self.project.get("game") or "").strip() and (self.project.get("build_dir") or "").strip())
@@ -3428,8 +2979,6 @@ class Studio(tk.Tk):
         dialog.title("Add bench kit")
         dialog.transient(self)
         dialog.grab_set()
-        dialog.cover = self.art.photo("cover", (124, 170))
-        tk.Label(dialog, image=dialog.cover, bg=self.palette.bg, bd=0).pack(side="left", padx=(0, 18))
         content = tk.Frame(dialog, bg=self.palette.bg)
         content.pack(side="left", fill="both", expand=True)
         self.label(content, "Add a bench kit", 18, self.palette.text, True).pack(anchor="w", pady=(11, 9))
@@ -4260,12 +3809,6 @@ class Studio(tk.Tk):
         if width < 200 or height < 120:
             return
         if not self.records:
-            size = (max(1, round(width * .76)), height)
-            if getattr(c, "art_size", None) != size:
-                c.art_size = size
-                art = "macabre_results" if self.macabre else "results"
-                c.picture = self.art.photo(art, size, background=self.palette.panel)
-            c.create_image(width, height / 2, image=c.picture, anchor="e")
             c.create_text(18, height / 2 - 13, anchor="w", text="No benchmark results yet",
                           fill=self.palette.text, font=self.font(15, "bold"))
             c.create_text(18, height / 2 + 15, anchor="w", text="Run a benchmark or import a result ZIP.",

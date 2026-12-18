@@ -16,7 +16,7 @@ Use **Settings → Animate launcher** to turn splash, Home, and navigation motio
 
 ## Themes
 
-The sidebar **Theme** picker above the Bench kit selector switches between **Lunar Dark** (default), **Vice City Nights** and **Lunar Studio** live, with no restart. The choice is saved as the `theme` key in `projects.json`; older builds ignore the unknown key. Vice City Nights grades the existing `assets/lunar-orbit.png` artwork at runtime (that asset must ship with the build — the frozen spec includes it; without Pillow a Tk-native approximation of the same grading and left fade is used). Lunar Studio layers the same lunar artwork, nebula clouds and starfield behind translucent panels on every page. Switching themes rebuilds the current page and preserves the Settings editor’s undo history.
+The sidebar **Theme** picker switches between **Lunar Dark**, **Vice City Nights**, **Lunar Studio** and **Crimson Macabre** with no restart. The default choice is Lunar Dark. The choice is saved as the `theme` key in `projects.json`. Older builds ignore the unknown key. Each theme changes colors, fonts and layout sizes. No theme loads artwork files. Switching themes rebuilds the current page and preserves the Settings editor undo history.
 
 ## Linux
 
@@ -89,15 +89,9 @@ Use `platform_commands` in a build or run to provide separate `linux` and `windo
 
 To graph capture FPS and frame time, configure the game or a capture wrapper to write a fresh CSV with a frame-time column such as `frame_time_ms` or `MsBetweenPresents`. Runs without a frame capture can still show process memory. Each custom session writes its raw data and result ZIP under the build destination's `benchmark-results` folder. The studio stores the kit library and project settings under `%LOCALAPPDATA%\Benchmark Studio`.
 
-## LUNA artwork
+## Plain interface
 
-The app uses the supplied `assets/luna-asset-sheet.png` for the Home banner, Windows icon, navigation icons, kit chooser, first-run splash, and empty Results view. The charts display recorded data separately from the Results illustration.
-
-### Original banner
-
-The built-in ImageGen tool generated `assets/lunar-orbit.png` from this prompt.
-
-> Use case: photorealistic-natural. Create a 3:1 landscape background banner for a desktop PC benchmark dashboard. Cinematic realistic lunar orbit seen from space. A large, cratered waxing crescent moon on the far right at about 80 percent of the image width, centered vertically, lit by a cool blue-white rim. Indigo-black skies, a few subtle stars, and understated cold blue atmospheric haze around the moon. Left half almost uniformly dark navy with generous negative space for high-contrast overlay text. Crisp lunar surface details. Dark lower edge. No graphics, no interface, no text, no logos, no watermark.
+The interface ships with no artwork files. The Home banner, the startup splash, the sidebar mark and the navigation rows render as plain text and solid colors. The empty Results view shows text only. The charts draw recorded data as before.
 
 ## FairBench Director + Results Screen (0.3.0)
 

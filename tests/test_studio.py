@@ -17,8 +17,6 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import bench_core as core
-from bench_art import Image as ArtImage, fade_opacity, grade_lunar_orbit
-from bench_nebula import nebula_backdrop, nebula_glass, nebula_sky, nebula_slice
 from benchdesk import DEFAULT_THEME, THEMES, Studio, theme_name
 
 
@@ -217,21 +215,6 @@ class StudioTests(unittest.TestCase):
                 self.assertEqual(core.prepare_activity_run(project, True), (root, "", "sample"))
             self.assertEqual(core.queue(root), ["old", "sample"])
 
-    def test_hero_veil_keeps_the_legacy_left_edge_blend(self):
-        opacity = fade_opacity(100)
-        self.assertEqual((opacity[0], opacity[29], opacity[58], opacity[-1]), (255, 64, 0, 0))
-        self.assertEqual(opacity, sorted(opacity, reverse=True))
-
-    def test_grade_lunar_orbit_tiny_sizes(self):
-        if ArtImage is None:
-            self.skipTest("Pillow unavailable")
-        source = ArtImage.new("RGB", (32, 16), (128, 128, 128))
-        for size in [(1, 1), (16, 1), (100, 50)]:
-            with self.subTest(size=size):
-                graded = grade_lunar_orbit(source, size)
-                self.assertEqual(graded.size, size)
-                self.assertEqual(graded.mode, "RGBA")
-
     def test_theme_registry_keeps_the_legacy_palette_and_layout(self):
         self.assertEqual(list(THEMES), ["Lunar Dark", "Vice City Nights", "Lunar Studio", "Crimson Macabre"])
         legacy = THEMES[DEFAULT_THEME]
@@ -279,22 +262,6 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(nebula.layout, vice.layout)
         self.assertEqual((macabre.palette.bg, macabre.palette.action_solid), ("#151311", "#86372E"))
 
-    def test_nebula_scene_and_glass_slices(self):
-        if ArtImage is None:
-            self.skipTest("Pillow unavailable")
-        p = THEMES["Lunar Studio"].palette
-        source = ArtImage.new("RGB", (64, 24), "white")
-        sky = nebula_sky(source, (40, 30), p.bg)
-        scene = nebula_backdrop(sky, (80, 60), (8, 2, 78, 24), p.bg, fade_opacity)
-        self.assertEqual((scene.size, scene.mode), ((40, 30), "RGB"))
-        tinted = nebula_glass(scene, p.panel)
-        raw = nebula_slice(scene, (8, 10, 38, 24), p.bg)
-        glass = nebula_slice(tinted, (8, 10, 38, 24), p.panel)
-        self.assertEqual((glass.size, glass.mode), ((30, 14), "RGB"))
-        self.assertLess(sum(glass.getpixel((20, 10))), sum(raw.getpixel((20, 10))))
-        outside = nebula_slice(tinted, (80, 60, 81, 61), p.panel)
-        self.assertEqual(outside.getpixel((0, 0)), (20, 16, 46))
-
     def test_nebula_text_contrast(self):
         def luminance(color):
             srgb = [int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
@@ -302,7 +269,7 @@ class StudioTests(unittest.TestCase):
             return sum(c * weight for c, weight in zip(linear, (.2126, .7152, .0722)))
 
         p = THEMES["Lunar Studio"].palette
-        # 24% of the brightest possible source pixel over the panel tint.
+        # Worst case panel tint used for the accessibility checks below.
         glass_max = "#4C495F"
         for foreground, background in (
             (p.text, p.field), (p.text, p.select), (p.text, glass_max), (p.muted, glass_max),
