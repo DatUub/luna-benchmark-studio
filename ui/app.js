@@ -25,6 +25,9 @@
   let liveLogLines = [];
   let benchNotice = "";
   let tauriEventsWired = false;
+  let catalogSearchText = "";
+  let catalogFilter = "all";
+  let catalogSelected = new Set();
 
   function pushLiveLog(text) {
     const now = new Date();
@@ -199,9 +202,18 @@
         return res;
       },
       add_builds: async (text) => await tauriInvoke("add_builds_batch", { text }),
+      catalog_rows: async () => await tauriInvoke("list_catalog_rows"),
+      add_catalog_rows: async (slugs, queue) => await tauriInvoke("add_catalog_rows", { slugs, queue }),
       enqueue_build: async (slug) => await tauriInvoke("enqueue_build", { slug }),
       build_build: async (slug) => {
         const res = await tauriInvoke("build_selected_build", { slug });
+        if (res && res.ok) {
+          try { res.state = await tauriInvoke("load_project_state"); } catch (_) {}
+        }
+        return res;
+      },
+      delete_build: async (slug) => {
+        const res = await tauriInvoke("delete_build", { slug });
         if (res && res.ok) {
           try { res.state = await tauriInvoke("load_project_state"); } catch (_) {}
         }
@@ -233,6 +245,9 @@
         return res;
       },
       save_settings: async (payload) => await tauriInvoke("save_project_settings", { payload }),
+      reuse_saved_paths: async () => await tauriInvoke("reuse_saved_paths"),
+      get_telemetry_enabled: async () => await tauriInvoke("get_telemetry_enabled"),
+      set_telemetry_enabled: async (enabled) => await tauriInvoke("set_telemetry_enabled", { enabled: !!enabled }),
       run_build: async (slug) => {
         const res = await tauriInvoke("run_selected_build", { slug: slug || null });
         if (res && res.ok) {
@@ -411,6 +426,53 @@
     }
   }
 
+  function hardwareSpec() {
+    const results = (state && state.results) || {};
+    const direct = results.screen && results.screen.systemSpecification;
+    if (direct && Object.keys(direct).length) return direct;
+    const runs = Array.isArray(results.runs) ? results.runs : [];
+    for (const run of runs) {
+      const spec = run && run.screen && run.screen.systemSpecification;
+      if (spec && Object.keys(spec).length) return spec;
+    }
+    return {};
+  }
+
+  function renderHardwareStrip() {
+    const spec = hardwareSpec();
+    const cores = (typeof navigator !== "undefined" && Number.isFinite(Number(navigator.hardwareConcurrency))) ? Number(navigator.hardwareConcurrency) : 0;
+    const cpu = spec["CPU Model"] || (cores > 0 ? `${cores} logical cores` : "Unavailable");
+    const gpuName = spec["GPU Model"] || "";
+    const gpuMb = Number(spec["GPU Memory (MB)"]);
+    const gpuMemory = Number.isFinite(gpuMb) && gpuMb > 0 ? ` · ${Math.round(gpuMb / 1024)} GB` : "";
+    const gpu = gpuName ? `${gpuName}${gpuMemory}` : "Unavailable";
+    const memMb = Number(spec["System Memory (MB)"]);
+    const memory = Number.isFinite(memMb) && memMb > 0 ? `${Math.round(memMb / 1024)} GB` : "Unavailable";
+    const osName = spec["OS Name"] || spec["OS Version"] || "Windows";
+    const cards = [["PROCESSOR", cpu], ["GRAPHICS", gpu], ["MEMORY", memory], ["OS", osName]];
+    return `<div class="hardware-strip">${cards.map(([label, value]) =>
+      `<div class="hardware-card" title="${esc(value)}"><div class="hardware-label">${label}</div><div class="hardware-value">${esc(value)}</div></div>`).join("")}</div>`;
+  }
+
+  function kitDescription(label) {
+    const text = String(label || "");
+    if (/fairbench/i.test(text)) return "Four-pass parity testing with director timelines, integrity gates, and results ZIP export.";
+    if (/standard|activity/i.test(text)) return "Standard actiVIty benchmark with console-matched settings and ZIP export.";
+    return "Active benchmark kit for this project.";
+  }
+
+  function renderRunSetupBar() {
+    const project = (state && state.project) || {};
+    const options = project.testKitOptions || ["Standard Kit", "FairBench Kit"];
+    const selected = project.testKit || "Standard Kit";
+    return `<div class="glass-card run-setup-bar">
+      <label class="field-label run-setup-label" for="runSetupKit">Kit</label>
+      <div class="run-setup-select">${selectHtml("runSetupKit", options, selected)}</div>
+      <div class="run-setup-desc">${esc(kitDescription(selected))}</div>
+      <button class="btn btn-sm" id="openKitSettings">Open kit settings</button>
+    </div>`;
+  }
+
   function renderBenchmarks() {
     const results = state.results || {};
     const history = results.history || [];
@@ -429,6 +491,8 @@
     }).join("");
     const consoleText = liveLogLines.length ? liveLogLines.join("\n") : "Runner output will stream here.";
     return `<div class="view benchmarks-view">
+      ${renderHardwareStrip()}
+      ${renderRunSetupBar()}
       <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${esc(benchNotice)}</div>
       <div class="glass-card status-strip" id="statusStrip">
         <div class="strip-title">LIVE RUN STATUS</div>
@@ -470,53 +534,186 @@
     if (viewResults) viewResults.onclick = () => { selectedRunId = null; current = "results"; updateNav(); updateTopbar(); renderView(); };
     const liveLogs = $("#openLiveLogsFolder");
     if (liveLogs) liveLogs.onclick = () => call("open_elevated_logs_folder");
+    const runKit = $("#runSetupKit");
+    if (runKit) runKit.onchange = () => call("set_test_kit", runKit.value);
+    const kitSettings = $("#openKitSettings");
+    if (kitSettings) kitSettings.onclick = () => { current = "settings"; updateNav(); updateTopbar(); renderView(); };
     const consoleEl = $("#liveConsole");
     if (consoleEl) consoleEl.scrollTop = consoleEl.scrollHeight;
   }
 
-  function renderBuilds() {
-    const b = state.builds || [];
-    const rows = b.length ? b.map((card) => {
-      const status = buildStatusFor(card);
-      const blocked = Boolean(card.blocked);
-      const blockedTip = blocked ? `Why blocked: ${card.unsafeReason || "unsafe build"}` : "";
-      const canRun = !blocked && buildHasExe(card);
-      return `<tr class="build-row ${blocked ? "blocked-row" : ""} ${selectedBuildSlug === card.slug ? "selected" : ""}" data-build-row="${esc(card.slug)}">
-        <td class="build-name-cell">${esc(card.name)}</td>
-        <td><span class="ref-pill mono">${esc(card.revision)}</span></td>
-        <td class="path-cell"><span class="mono path-text" title="${esc(card.path)}">${esc(card.path)}</span></td>
-        <td><span class="status-dot ${buildDotClassFor(card)}"></span><span class="status-label"${blocked ? ` title="${esc(blockedTip)}"` : ""}>${esc(status)}</span></td>
-        <td class="row-actions">
-          ${blocked
-            ? `<button class="btn btn-sm row-build" disabled title="${esc(blockedTip)}">Build</button><button class="btn btn-sm row-run" disabled title="${esc(blockedTip)}">Run</button><button class="btn btn-sm row-action" disabled title="${esc(blockedTip)}">Queue</button>`
-            : `${!canRun ? `<button class="btn btn-sm row-build" data-build-build="${esc(card.slug)}">Build</button>` : ""}
+  function catalogMergedRows() {
+    const catalogRows = Array.isArray(state.catalog) ? state.catalog : [];
+    const builds = Array.isArray(state.builds) ? state.builds : [];
+    const buildBySlug = new Map();
+    for (const card of builds) {
+      const key = String((card && card.slug) || "").toLowerCase();
+      if (key) buildBySlug.set(key, card);
+    }
+    const used = new Set();
+    const merged = [];
+    for (const row of catalogRows) {
+      const key = String((row && row.slug) || "").toLowerCase();
+      const card = buildBySlug.get(key) || null;
+      if (card) used.add(key);
+      merged.push({ row, card });
+    }
+    for (const card of builds) {
+      const key = String((card && card.slug) || "").toLowerCase();
+      if (key && used.has(key)) continue;
+      merged.push({ row: null, card });
+    }
+    return merged;
+  }
+
+  function catalogFilteredRows() {
+    const query = catalogSearchText.trim().toLowerCase();
+    return catalogMergedRows().filter(({ row, card }) => {
+      const added = Boolean((row && row.added) || card);
+      if (catalogFilter === "added" && !added) return false;
+      if (catalogFilter === "not-added" && added) return false;
+      if (!query) return true;
+      return [row?.slug, row?.name, row?.source, row?.ref, row?.gpu, row?.family,
+        card?.slug, card?.name, card?.revision, card?.path]
+        .some((value) => String(value ?? "").toLowerCase().includes(query));
+    });
+  }
+
+  function renderCatalogRows() {
+    const entries = catalogFilteredRows();
+    if (!entries.length) {
+      return `<tr><td colspan="7" class="empty-state">No builds or catalog entries match this view.</td></tr>`;
+    }
+    return entries.map(({ row, card }) => {
+      const slug = String((card && card.slug) || (row && row.slug) || "");
+      const selectSlug = String((row && row.slug) || slug);
+      const name = (card && card.name) || (row && row.name) || slug;
+      const blocked = Boolean((card && card.blocked) || (row && row.blocked));
+      const blockReason = (card && card.blocked && card.unsafeReason) || (row && row.blocked && row.reason) || "unsafe build";
+      const added = Boolean((row && row.added) || card);
+      const disabled = blocked || added || Boolean(card);
+      const checked = !disabled && catalogSelected.has(selectSlug);
+      const status = blocked ? "Blocked \u00b7 unsafe" : card ? buildStatusFor(card) : (row && row.added ? "Added" : "Available");
+      const statusTip = blocked ? `Why blocked: ${blockReason}` : "";
+      let statusHtml;
+      if (blocked) {
+        statusHtml = `<span class="status-dot blocked"></span><span class="status-label" title="${esc(statusTip)}">Blocked \u00b7 unsafe</span>`;
+      } else if (card) {
+        statusHtml = `<span class="status-dot ${buildDotClassFor(card)}"></span><span class="status-label">${esc(status)}</span>`;
+      } else if (row && row.added) {
+        statusHtml = `<span class="status-dot installed"></span><span class="status-label">Added</span>`;
+      } else {
+        statusHtml = `<span class="status-label catalog-available">Available</span>`;
+      }
+      const source = (row && row.source) || "";
+      const path = card && card.path && card.path !== "not built yet" && card.path !== "not installed" ? card.path : "";
+      const sourceMain = source || path || "-";
+      const pathMeta = source && path ? `<div class="build-meta catalog-path-meta" title="${esc(path)}">${esc(path)}</div>` : "";
+      const ref = (row && row.ref) || (card && card.revision) || "latest";
+      const gpu = (row && row.gpu) || "?";
+      let actionsHtml;
+      if (card) {
+        const canRun = !blocked && buildHasExe(card);
+        const actionButtons = blocked
+          ? `<button class="btn btn-sm row-build" disabled title="${esc(statusTip)}">Build</button><button class="btn btn-sm row-run" disabled title="${esc(statusTip)}">Run</button><button class="btn btn-sm row-action" disabled title="${esc(statusTip)}">Queue</button>`
+          : `${!canRun ? `<button class="btn btn-sm row-build" data-build-build="${esc(card.slug)}">Build</button>` : ""}
           ${canRun ? `<button class="btn btn-sm row-run" data-build-run="${esc(card.slug)}">Run</button>` : ""}
-          ${!card.queued && canRun ? `<button class="btn btn-sm row-action" data-build-queue="${esc(card.slug)}">Queue</button>` : ""}`}
+          ${!card.queued && canRun ? `<button class="btn btn-sm row-action" data-build-queue="${esc(card.slug)}">Queue</button>` : ""}`;
+        actionsHtml = `<div class="row-actions">${actionButtons}
           <button class="icon-btn" data-build-open="${esc(card.slug)}" ${card.folder ? `title="Open Folder: ${esc(card.folder)}" aria-label="Open Folder"` : `disabled title="Build folder not created yet" aria-label="Build folder not created yet" aria-disabled="true"`}>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6Zm2 3v9h14V9H5Z"/></svg>
           </button>
-        </td>
+          <button class="btn btn-sm btn-danger row-delete" data-build-delete="${esc(card.slug)}" title="Delete build entry">Delete</button>
+        </div>`;
+      } else if (row && row.added) {
+        actionsHtml = `<div class="row-actions"><button class="btn btn-sm btn-danger row-delete" data-build-delete="${esc(selectSlug)}" title="Delete build entry">Delete</button></div>`;
+      } else {
+        actionsHtml = `<span class="build-meta">-</span>`;
+      }
+      const rowSelected = Boolean((card && selectedBuildSlug === card.slug) || checked);
+      const title = disabled ? esc(blocked ? blockReason : (card ? "Installed or added build" : "Already added")) : "Select build";
+      return `<tr class="build-row catalog-row ${blocked ? "blocked-row" : ""} ${rowSelected ? "selected" : ""}" data-catalog-row="${esc(selectSlug)}"${card ? ` data-build-row="${esc(card.slug)}"` : ""}>
+        <td class="catalog-check-cell"><input type="checkbox" class="catalog-check" data-catalog-select="${esc(selectSlug)}" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""} title="${title}" /></td>
+        <td class="build-name-cell"><strong>${esc(name)}</strong><div class="build-meta">${esc(slug)}${card && card.local ? " \u00b7 Local" : ""}</div></td>
+        <td class="catalog-source-cell"><span class="mono path-text" title="${esc(sourceMain)}">${esc(sourceMain)}</span>${pathMeta}</td>
+        <td><span class="ref-pill mono">${esc(ref)}</span></td>
+        <td>${esc(gpu)}</td>
+        <td>${statusHtml}</td>
+        <td class="catalog-actions-cell">${actionsHtml}</td>
       </tr>`;
-    }).join("") : `<tr><td colspan="5" class="empty-state">No builds yet. Use + Add Build or Import Local.</td></tr>`;
+    }).join("");
+  }
+
+  function updateCatalogRows() {
+    const body = $("#catalogBody");
+    if (body) body.innerHTML = renderCatalogRows();
+    const count = $("#catalogCount");
+    if (count) count.textContent = `${catalogFilteredRows().length}/${catalogMergedRows().length}`;
+  }
+
+  async function addCatalogSelected(queue) {
+    const slugs = Array.from(catalogSelected);
+    if (!slugs.length) {
+      toast("Select at least one catalog build first");
+      return;
+    }
+    const result = await call("add_catalog_rows", slugs, Boolean(queue));
+    if (result && result.ok) {
+      catalogSelected.clear();
+      if (current === "builds") renderView();
+    }
+  }
+
+  async function refreshCatalog() {
+    const bridge = api();
+    if (!bridge || typeof bridge.catalog_rows !== "function") return;
+    try {
+      const res = await bridge.catalog_rows();
+      if (res && res.ok) {
+        if (!state) state = {};
+        state.catalog = res.rows || res.catalog || [];
+        catalogSelected.clear();
+        if (current === "builds") renderView();
+        toast("Catalog refreshed");
+      } else if (res && res.message) {
+        toast(res.message);
+      }
+    } catch (err) {
+      toast(String(err && err.message ? err.message : err));
+    }
+  }
+
+  function renderBuilds() {
+    const total = catalogMergedRows().length;
     return `<div class="view builds-view">
-      <div class="glass-card toolbar">
-        <div class="toolbar-actions">
-          <button class="btn" id="openAddBuild">+ Add Build</button>
-          <button class="btn" id="importLocalBuild">Import Local</button>
-        </div>
-      </div>
       <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${esc(benchNotice)}</div>
-      <section class="bench-main">
-        <div class="glass-card builds-card">
-          <div class="builds-head"><h2>Builds</h2><span class="build-count">${b.length}</span></div>
-          <div class="table-wrap build-table-wrap">
-            <table class="build-table">
-              <thead><tr><th>Name</th><th>Ref</th><th>Path</th><th>Status</th><th></th></tr></thead>
-              <tbody>${rows}</tbody>
-            </table>
+      <div class="glass-card catalog-card" id="catalogPanel">
+        <div class="builds-head catalog-head">
+          <h2>Build Catalog</h2><span class="build-count" id="catalogCount">${catalogFilteredRows().length}/${total}</span>
+          <div class="catalog-controls">
+            <input id="catalogSearch" class="catalog-search" type="search" placeholder="Search builds and catalog" value="${esc(catalogSearchText)}" aria-label="Search builds and catalog" />
+            <div class="select-wrap catalog-filter-wrap">
+              <select id="catalogFilter" aria-label="Filter catalog">
+                <option value="all" ${catalogFilter === "all" ? "selected" : ""}>All</option>
+                <option value="not-added" ${catalogFilter === "not-added" ? "selected" : ""}>Not added</option>
+                <option value="added" ${catalogFilter === "added" ? "selected" : ""}>Added</option>
+              </select>
+              <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 9 5 5 5-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </div>
+            <button class="btn btn-sm" id="catalogRefresh">Refresh</button>
+            <button class="btn btn-sm btn-primary" id="openAddBuild">+ Add Build</button>
+            <button class="btn btn-sm" id="importLocalBuild">Import Local</button>
+            <button class="btn btn-sm" id="catalogAddSelected">Add selected</button>
+            <button class="btn btn-sm" id="catalogAddQueueSelected">Add &amp; queue selected</button>
           </div>
         </div>
-      </section>
+        <div class="table-wrap catalog-table-wrap" id="catalogTableWrap">
+          <table class="build-table catalog-table">
+            <thead><tr><th></th><th>Build</th><th>Source / Path</th><th>Ref</th><th>GPU</th><th>Status</th><th>Actions</th></tr></thead>
+            <tbody id="catalogBody">${renderCatalogRows()}</tbody>
+          </table>
+        </div>
+      </div>
     </div>`;
   }
 
@@ -577,8 +774,56 @@
       call("run_build", btn.dataset.buildRun);
     }; });
     $$("[data-build-queue]", $("#viewRoot")).forEach((btn) => { if (btn.disabled) return; btn.onclick = () => call("enqueue_build", btn.dataset.buildQueue); });
+    $$("[data-build-delete]", $("#viewRoot")).forEach((btn) => {
+      if (btn.disabled) return;
+      btn.onclick = async (event) => {
+        event.stopPropagation();
+        const slug = btn.dataset.buildDelete;
+        const card = (state.builds || []).find((b) => String(b.slug || "").toLowerCase() === String(slug || "").toLowerCase());
+        const name = (card && card.name) || slug;
+        if (!window.confirm(`Delete build "${name}"?\n\nThis removes it from projects.json. Build files are not deleted.`)) return;
+        const result = await call("delete_build", slug);
+        if (result && result.ok) {
+          if (selectedBuildSlug === slug) selectedBuildSlug = null;
+          catalogSelected.delete(slug);
+          await refreshState();
+          if (typeof refreshCatalog === "function") await refreshCatalog();
+        }
+      };
+    });
+    wireCatalog();
     const consoleEl = $("#liveConsole");
     if (consoleEl) consoleEl.scrollTop = consoleEl.scrollHeight;
+  }
+
+  function wireCatalog() {
+    const search = $("#catalogSearch");
+    if (search) search.oninput = () => { catalogSearchText = search.value; updateCatalogRows(); };
+    const filter = $("#catalogFilter");
+    if (filter) filter.onchange = () => { catalogFilter = filter.value; updateCatalogRows(); };
+    const wrap = $("#catalogTableWrap");
+    if (wrap) {
+      const syncSelection = () => {
+        $$(".catalog-check", wrap).forEach((box) => {
+          const row = box.closest("tr");
+          const selected = box.checked && !box.disabled;
+          if (row) row.classList.toggle("selected", selected);
+        });
+      };
+      wrap.onchange = (event) => {
+        const box = event.target && event.target.closest("[data-catalog-select]");
+        if (!box || box.disabled) return;
+        const slug = box.dataset.catalogSelect;
+        if (box.checked) catalogSelected.add(slug); else catalogSelected.delete(slug);
+        syncSelection();
+      };
+    }
+    const refresh = $("#catalogRefresh");
+    if (refresh) refresh.onclick = () => refreshCatalog();
+    const add = $("#catalogAddSelected");
+    if (add) add.onclick = () => addCatalogSelected(false);
+    const addQueue = $("#catalogAddQueueSelected");
+    if (addQueue) addQueue.onclick = () => addCatalogSelected(true);
   }
 
   function renderQueueCard() {
@@ -589,14 +834,22 @@
         <td class="mono">${esc(row.revision)}</td>
         <td>${esc(row.testKit)}</td>
         <td><div>${pill(row.status)}</div>${row.lastResult ? `<div class="build-meta queue-last-result">${esc(row.lastResult)}</div>` : ""}</td>
-      </tr>`).join("") : `<tr><td colspan="4" class="empty-state">Queue is empty. Add builds from Builds.</td></tr>`;
+      </tr>`).join("") : "";
+    const table = rows.length ? `<div class="table-wrap"><table>
+        <thead><tr><th>Build</th><th>Commit/Tag</th><th>Test Kit</th><th>Status</th></tr></thead>
+        <tbody>${body}</tbody>
+      </table></div>` : `<div class="queue-empty">
+        <div class="queue-empty-title">Run queue is empty</div>
+        <div class="queue-empty-copy">Add builds from the catalog or paste a repo URL to get started.</div>
+        <div class="queue-empty-actions">
+          <button class="btn btn-sm" id="queueOpenBuilds">Open Builds</button>
+          <button class="btn btn-sm btn-primary" id="queueAddBuild">+ Add build</button>
+        </div>
+      </div>`;
     return `<div class="glass-card queue-card">
       <h2 class="card-title">Run Queue</h2>
       <p class="card-sub">Select rows to reorder, pause, remove or run.</p>
-      <div class="table-wrap"><table>
-        <thead><tr><th>Build</th><th>Commit/Tag</th><th>Test Kit</th><th>Status</th></tr></thead>
-        <tbody>${body}</tbody>
-      </table></div>
+      ${table}
       <div class="queue-toolbar">
         <div class="toolbar-group">
           <button class="btn btn-sm" data-queue-action="up">Up</button>
@@ -633,6 +886,10 @@
         call("queue_action", action, ids);
       };
     });
+    const openBuilds = $("#queueOpenBuilds");
+    if (openBuilds) openBuilds.onclick = () => { current = "builds"; updateNav(); updateTopbar(); renderView(); };
+    const addBuild = $("#queueAddBuild");
+    if (addBuild) addBuild.onclick = openModal;
   }
 
   function kvRows(obj) {
@@ -640,8 +897,14 @@
       `<div class="kv"><span class="k">${esc(k)}</span><span class="v">${esc(v ?? "-")}</span></div>`).join("");
   }
 
-  function kvSection(title, obj) {
+  function kvSection(title, obj, inline = false) {
     if (!Object.keys(obj || {}).length) return "";
+    if (inline) {
+      const items = Object.entries(obj || {}).map(([k, v]) =>
+        `<span class="kv-inline"><span class="k">${esc(k)}:</span> <span class="v">${esc(v ?? "-")}</span></span>`).join("");
+      return `<div class="sub-heading">${esc(title)}</div>
+            <div class="kv-list kv-list-wrap">${items}</div>`;
+    }
     return `<div class="sub-heading">${esc(title)}</div>
             <div class="kv-list">${kvRows(obj)}</div>`;
   }
@@ -1004,7 +1267,7 @@
             <div class="kv-list">${kvRows(screen.settings)}</div>
             ${kvSection("Frame Generation", screen.frameGeneration)}
             ${kvSection("Resolution Scaling", screen.resolutionScaling)}
-            ${kvSection("Ray Tracing", screen.rayTracing)}
+            ${kvSection("Ray Tracing", screen.rayTracing, true)}
           </div>
         </div>
       </div>
@@ -1060,8 +1323,14 @@
 
   function renderGates() {
     const data = state.results || {};
-    const receipt = data.gateReceipt || {};
+    const liveGate = state.latestGateReceipt || null;
+    const liveGates = liveGate && liveGate.gates ? liveGate.gates : null;
+    const usingLive = Boolean(liveGates && Object.keys(liveGates).length);
+    const receipt = usingLive ? { gates: liveGates } : (data.gateReceipt || {});
     const gates = receipt.gates || {};
+    const overall = usingLive ? (liveGate.overall || "") : (data.gateOverall || "");
+    const runStatus = usingLive ? (liveGate.runStatus || "") : "";
+    const gateLabel = usingLive ? (liveGate.label || "No benchmark results yet") : (data.latestLabel || "No benchmark results yet");
     const defs = [
       ["G1", "Pipelines"], ["G2", "RT Geometry"], ["G3", "Present Sync"], ["G4", "Loops & Mesh"], ["Item5", "Item 5 - FG Counters"],
     ];
@@ -1087,15 +1356,16 @@
         <td class="reason-cell" title="${esc(row.reason)}">${esc(row.reason || "-")}</td>
         <td><button class="btn btn-sm" data-failed-open="${esc(row.name)}">Open Log Folder</button></td>
       </tr>`).join("") : `<tr><td colspan="6" class="empty-state">No quarantined failed runs found.</td></tr>`;
-    const held = data.consoleValuesHeld;
+    const held = usingLive ? liveGate.consoleValuesHeld : data.consoleValuesHeld;
     return `<div class="view">
       <div class="glass-card">
         <div class="section-head" style="justify-content:space-between;">
           <div><h2 class="card-title">4-Gate + Item 5</h2>
-          <div class="card-sub">${esc(data.latestLabel || "No benchmark results yet")}</div></div>
+          <div class="card-sub">${esc(gateLabel)}</div></div>
           <div class="gates-head-side">
             <div class="badge-row">
-              ${pill(`Overall: ${data.gateOverall || "-"}`, badgeClass(data.gateOverall))}
+              ${pill(`Overall: ${overall || "-"}`, badgeClass(overall))}
+              ${runStatus && runStatus !== "COMPLETED" ? pill(runStatus, badgeClass(runStatus)) : ""}
               ${pill(`consoleValuesHeld: ${held === true ? "true" : held === false ? "false" : "-"}`, held === true ? "pass" : held === false ? "fail" : "")}
             </div>
             <div class="toolbar-group">
@@ -1198,6 +1468,7 @@
           ${fieldRows}
           <div class="toolbar-group" style="margin-top:12px;">
             <button class="btn btn-primary btn-sm" id="saveSettings">Save project</button>
+            <button class="btn btn-sm" id="reuseSavedPaths">Reuse saved paths</button>
             <button class="btn btn-sm" id="settingsOpenKit">Open Kit Folder</button>
           </div>
         </div>
@@ -1238,6 +1509,14 @@
             <button class="btn btn-sm" id="settingsOpenThemes">Open Themes Folder</button>
           </div>
           <div class="setting-row">
+            <div class="label-col">
+              <div class="label"><label for="settingsTelemetryEnabled">Allow telemetry</label></div>
+              <div class="desc">Off by default. Nothing is sent unless you turn this on. Benchmark results stay on this PC.</div>
+            </div>
+            <input type="checkbox" id="settingsTelemetryEnabled" aria-label="Allow telemetry" ${s.telemetry_enabled === true ? "checked" : ""}
+                   style="width:18px;height:18px;accent-color:var(--accent);cursor:pointer;flex-shrink:0;" />
+          </div>
+          <div class="setting-row">
             <div class="label-col"><div class="label">Active Kit</div></div>
             <div class="value">${esc(s.testKit || "-")}</div>
           </div>
@@ -1269,6 +1548,19 @@
       if (theme) payload.theme = theme.value;
       const result = await call("save_settings", payload);
       if (result && result.ok) settingsDraft = {};
+    };
+    const reuseSaved = $("#reuseSavedPaths");
+    if (reuseSaved) reuseSaved.onclick = async () => {
+      const payload = Object.assign({}, settingsDraft);
+      const theme = $("#settingsTheme");
+      if (theme) payload.theme = theme.value;
+      const saved = await call("save_settings", payload);
+      if (!(saved && saved.ok)) return;
+      const result = await call("reuse_saved_paths");
+      if (result && result.ok) {
+        settingsDraft = {};
+        renderAll();
+      }
     };
     $$("#settingsOpenKit, #settingsOpenKitFolder").forEach((btn) => {
       btn.onclick = () => call("open_kit_folder");
@@ -1308,6 +1600,11 @@
     }
     const themesBtn = $("#settingsOpenThemes");
     if (themesBtn) themesBtn.onclick = () => call("open_themes_folder");
+    const telemetry = $("#settingsTelemetryEnabled");
+    if (telemetry) telemetry.onchange = async () => {
+      const result = await call("set_telemetry_enabled", telemetry.checked);
+      if (!(result && result.ok)) telemetry.checked = !telemetry.checked;
+    };
     const refresh = $("#settingsRefresh");
     if (refresh) refresh.onclick = () => refreshState();
   }

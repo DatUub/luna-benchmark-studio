@@ -286,6 +286,211 @@ pub fn activity_build_requires_native_link(source: &str) -> bool {
     github_repo_from_url(source).map(|r| r.eq_ignore_ascii_case("dagorhir-larpiest/dagorhir")).unwrap_or(false)
 }
 
+fn json_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().map(|v| v != 0.0).unwrap_or(false),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
+pub fn build_executable(work: &Path, slug: &str, info: &Value) -> PathBuf {
+    if let Some(run_exe) = info.get("runExe").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        work.join(format!("{}-run", slug)).join(run_exe)
+    } else {
+        let exe = info.get("exe").and_then(|v| v.as_str()).unwrap_or("");
+        work.join(format!("{}-src", slug)).join(exe)
+    }
+}
+
+pub fn installed_build(work: &Path, slug: &str) -> Option<Value> {
+    if work.as_os_str().is_empty() || slug.is_empty() {
+        return None;
+    }
+    let mut chars = slug.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+        return None;
+    }
+    let text = fs::read_to_string(work.join("build-info").join(format!("{}.json", slug))).ok()?;
+    let info: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    if !info.is_object() || !info.get("ready").map(json_truthy).unwrap_or(false) {
+        return None;
+    }
+    if build_executable(work, slug, &info).is_file() { Some(info) } else { None }
+}
+
+pub fn detect_build_family(exe_path: &str, source: &str, name: &str, info: Option<&Value>) -> String {
+    if let Some(info) = info {
+        let family = info.get("family").and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+        if family == "victory" || family == "larp" {
+            return family;
+        }
+    }
+    let text = format!("{} {} {}", exe_path, source, name).to_ascii_lowercase();
+    for term in ["victory", "vertex", "qfv", "revive", "vesper", "hyphen", "miranda", "foxhound", "leila", "echidna"] {
+        if text.contains(term) { return "victory".to_string(); }
+    }
+    "larp".to_string()
+}
+
+pub fn activity_queue_names(root: &Path) -> Vec<String> {
+    fs::read_to_string(root.join("queue.txt")).unwrap_or_default().lines()
+        .filter(|row| {
+            let trimmed = row.trim();
+            !trimmed.is_empty() && !row.trim_start().starts_with('#') && row.split('|').count() >= 6
+        })
+        .filter_map(|row| row.split('|').next().map(|name| name.trim().to_string()))
+        .collect()
+}
+
+fn activity_catalog_rows(root: &Path) -> Vec<Vec<String>> {
+    fs::read_to_string(root.join("builds").join("catalog.txt")).unwrap_or_default().lines()
+        .filter(|row| {
+            let trimmed = row.trim();
+            !trimmed.is_empty() && !row.trim_start().starts_with('#') && row.split('|').count() == 6
+        })
+        .map(|row| row.trim().split('|').map(|field| field.trim().to_string()).collect())
+        .collect()
+}
+
+pub fn activity_catalog_row(root: &Path, slug: &str) -> Option<(String, String)> {
+    activity_catalog_rows(root).into_iter()
+        .find(|row| row.first().map(|s| s == slug).unwrap_or(false))
+        .map(|row| (row.get(1).cloned().unwrap_or_default(), row.get(2).cloned().unwrap_or_default()))
+}
+
+pub fn activity_run_builds(project: &Value) -> Vec<String> {
+    let root = project_root(project);
+    let mut names = activity_queue_names(&root);
+    if !root.join("builds").join("_template").join("runner.json").is_file()
+        || !root.join("lib").join("kit.ps1").is_file()
+    {
+        return names;
+    }
+    let work_text = project.get("build_dir").and_then(|v| v.as_str()).unwrap_or("");
+    let work = PathBuf::from(work_text);
+    if work_text.is_empty() || !work.is_absolute() {
+        return names;
+    }
+    let setup_text = fs::read_to_string(root.join("scripts").join("setup.ps1")).unwrap_or_default();
+    let mixed_runner = activity_kit_is_victory_only(&setup_text);
+    for row in activity_catalog_rows(&root) {
+        let slug = row.get(0).cloned().unwrap_or_default();
+        if slug.is_empty() || names.contains(&slug) { continue; }
+        if let Some(info) = installed_build(&work, &slug) {
+            let name = row.get(1).cloned().unwrap_or_default();
+            let source = row.get(2).cloned().unwrap_or_default();
+            if mixed_runner || detect_build_family("", &source, &name, Some(&info)) == "victory" {
+                names.push(slug);
+            }
+        }
+    }
+    names
+}
+
+pub fn inherit_kit_paths(project: &mut Value, previous: &Value) {
+    if !project.is_object() { *project = json!({}); }
+    let previous_game_text = previous.get("game").and_then(|v| v.as_str()).unwrap_or("");
+    if previous_game_text.is_empty() { return; }
+    let game = PathBuf::from(previous_game_text);
+    if !game.is_absolute() || !game.is_file() { return; }
+    if cfg!(windows) {
+        let exe = game.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("exe")).unwrap_or(false);
+        if !exe { return; }
+    }
+    let current_game = project.get("game").and_then(|v| v.as_str()).unwrap_or("");
+    if current_game.is_empty() {
+        project["game"] = json!(game.to_string_lossy().to_string());
+    }
+    let current_build = project.get("build_dir").and_then(|v| v.as_str()).unwrap_or("");
+    if !current_build.is_empty() { return; }
+    let previous_work_text = previous.get("build_dir").and_then(|v| v.as_str()).unwrap_or("");
+    if previous_work_text.is_empty() { return; }
+    let previous_work = PathBuf::from(previous_work_text);
+    if !previous_work.is_absolute() || !previous_work.is_dir() { return; }
+    let project_game_text = project.get("game").and_then(|v| v.as_str()).unwrap_or("");
+    let project_game = PathBuf::from(project_game_text);
+    if project_game == game {
+        project["build_dir"] = json!(previous_work.to_string_lossy().to_string());
+    }
+}
+
+pub fn reusable_project_setup(project: &Value, projects: &[Value], active_index: usize) -> Option<Value> {
+    let mut setups: Vec<((PathBuf, PathBuf), (Value, bool))> = Vec::new();
+    for (index, previous) in projects.iter().enumerate() {
+        if index == active_index { continue; }
+        let mut candidate = project.clone();
+        inherit_kit_paths(&mut candidate, previous);
+        let game_text = candidate.get("game").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let work_text = candidate.get("build_dir").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if game_text.is_empty() || work_text.is_empty() { continue; }
+        let game = PathBuf::from(&game_text);
+        let work = PathBuf::from(&work_text);
+        if !game.is_absolute() || !work.is_absolute() || !game.is_file() || !work.is_dir() { continue; }
+        let mode = candidate.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+        let installed: Vec<String> = if mode == "activity" {
+            activity_run_builds(&candidate).into_iter()
+                .filter(|slug| installed_build(&work, slug).is_some())
+                .collect()
+        } else { Vec::new() };
+        let mut setup = json!({"game": game_text, "build_dir": work_text});
+        let existing_only = candidate.get("only").and_then(|v| v.as_str()).unwrap_or("");
+        if existing_only.is_empty() && installed.len() == 1 {
+            setup["only"] = json!(installed[0]);
+        }
+        let key = (game, work);
+        let value = (setup, !installed.is_empty());
+        if let Some(slot) = setups.iter_mut().find(|(existing, _)| *existing == key) {
+            *slot = (key, value);
+        } else {
+            setups.push((key, value));
+        }
+    }
+    let ready: Vec<Value> = setups.iter().filter(|(_, (_, ready))| *ready).map(|(_, (setup, _))| setup.clone()).collect();
+    let choices: Vec<Value> = if !ready.is_empty() { ready } else { setups.iter().map(|(_, (setup, _))| setup.clone()).collect() };
+    if choices.len() == 1 { Some(choices[0].clone()) } else { None }
+}
+
+pub fn register_installed_activity_build(root: &Path, project: &Value, slug: &str) -> Result<bool, String> {
+    if slug.is_empty() {
+        return Ok(false);
+    }
+    if !activity_run_builds(project).iter().any(|name| name == slug) {
+        return Ok(false);
+    }
+    let work = PathBuf::from(project.get("build_dir").and_then(|v| v.as_str()).unwrap_or(""));
+    if !work.is_absolute() { return Ok(false); }
+    if let Some((display, source)) = activity_catalog_row(root, slug) {
+        if let Some(build) = installed_build(&work, slug) {
+            let setup_text = fs::read_to_string(root.join("scripts").join("setup.ps1")).unwrap_or_default();
+            let victory_only = activity_kit_is_victory_only(&setup_text);
+            if victory_only && activity_build_needs_larp(&work, slug, &source) {
+                if activity_build_requires_native_link(&source)
+                    && build.get("viperLink").and_then(|v| v.as_bool()) != Some(true)
+                {
+                    return Err(format!(
+                        "{}'s installed launcher cannot use this kit's linked game copy. Select Repair launcher on its Builds row to rebuild it with the native mod hook.",
+                        display
+                    ));
+                }
+                write_activity_build_runner(root, &work, slug, &display, &source)?;
+            }
+        }
+    }
+    if activity_queue_names(root).iter().any(|name| name == slug) {
+        return Ok(false);
+    }
+    write_build_queue_entry(root, slug, &activity_runner_entry(slug))?;
+    Ok(true)
+}
+
 pub fn activity_build_needs_larp(work: &Path, slug: &str, source: &str) -> bool {
     let info = fs::read_to_string(work.join("build-info").join(format!("{}.json", slug))).ok()
         .and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).ok());
@@ -315,8 +520,6 @@ pub fn find_build_info_exe(work: &Path, slug: &str) -> Option<String> {
 }
 
 pub fn write_activity_build_runner(root: &Path, work: &Path, slug: &str, display: &str, source_url: &str) -> Result<bool, String> {
-    let template_path = root.join("builds").join("_template").join("runner.json");
-    if !template_path.is_file() { return Ok(false); }
     let runner_path = root.join("builds").join(slug).join("runner.json");
     if runner_path.is_file() {
         if let Ok(t) = fs::read_to_string(&runner_path) {
@@ -325,16 +528,51 @@ pub fn write_activity_build_runner(root: &Path, work: &Path, slug: &str, display
             }
         }
     }
-    let template_text = fs::read_to_string(&template_path).map_err(|e| e.to_string())?;
-    let mut runner: Value = serde_json::from_str(template_text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
+    let template_path = root.join("builds").join("_template").join("runner.json");
+    if !template_path.is_file() {
+        return Err("The imported kit is missing its runner template.".to_string());
+    }
+    let template_text = fs::read_to_string(&template_path)
+        .map_err(|e| format!("Could not read imported kit runner template: {}", e))?;
+    let mut runner: Value = serde_json::from_str(template_text.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("The imported kit's runner template is not valid JSON: {}", e))?;
+    if !runner.is_object() {
+        return Err("The imported kit's runner template must be a JSON object.".to_string());
+    }
     let info_text = fs::read_to_string(work.join("build-info").join(format!("{}.json", slug))).unwrap_or_default();
     let info: Value = serde_json::from_str(info_text.trim_start_matches('\u{feff}')).unwrap_or_else(|_| json!({}));
     let family = info.get("family").and_then(|v| v.as_str()).unwrap_or("victory").to_string();
     let source_dir = work.join(format!("{}-src", slug));
     let exe = find_build_info_exe(work, slug).unwrap_or_default();
-    let prefixes: Vec<String> = info.get("prefixes").and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).filter(|s| s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).collect())
-        .unwrap_or_else(|| info.get("envPrefix").and_then(|v| v.as_str()).map(|s| vec![s.to_string()]).unwrap_or_else(|| vec![family.to_ascii_uppercase()]));
+    let valid_prefix = |s: &str| {
+        let mut chars = s.chars();
+        matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let mut raw_prefixes: Vec<String> = match info.get("prefixes") {
+        Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect(),
+        Some(Value::String(s)) => vec![s.clone()],
+        _ => info.get("envPrefix").and_then(|v| v.as_str()).map(|s| vec![s.to_string()]).unwrap_or_default(),
+    };
+    if raw_prefixes.is_empty() {
+        if let Some(env_prefix) = info.get("envPrefix").and_then(|v| v.as_str()) {
+            raw_prefixes.push(env_prefix.to_string());
+        }
+    }
+    let prefixes: Vec<String> = raw_prefixes.into_iter().filter(|s| valid_prefix(s)).collect();
+    let prep: Vec<String> = info.get("prep").and_then(|v| v.as_str()).unwrap_or("")
+        .split_whitespace()
+        .map(|command| if command == "warm" { command.to_string() } else { format!("{} {{game}}", command) })
+        .collect();
+    let ray_tracing_env: Option<(String, String)> = info.get("rayTracing").and_then(|v| v.as_str())
+        .and_then(|text| text.strip_prefix("env:"))
+        .and_then(|rest| {
+            let (key, tail) = rest.split_once('=')?;
+            let (value, _) = tail.split_once('/')?;
+            if !key.is_empty() && key.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') {
+                Some((key.to_string(), value.to_string()))
+            } else { None }
+        });
     if let Some(obj) = runner.as_object_mut() {
         obj.insert("name".into(), json!(slug));
         obj.insert("display".into(), json!(display));
@@ -347,7 +585,14 @@ pub fn write_activity_build_runner(root: &Path, work: &Path, slug: &str, display
         obj.insert("boot".into(), json!("keys"));
         obj.insert("keepAlive".into(), json!("keys"));
         obj.insert("requires".into(), json!([]));
+        obj.insert("prep".into(), json!(prep));
         obj.insert("_studioFamily".into(), json!(family));
+        if let Some((key, value)) = ray_tracing_env {
+            let env = obj.entry("env".to_string()).or_insert_with(|| json!({}));
+            if let Some(env_obj) = env.as_object_mut() {
+                env_obj.insert(key, json!(value));
+            }
+        }
         if family == "larp" {
             obj.insert("args".into(), json!(["run", "\"{gamePath}\"", "--execute", "--console", "{console}", "--", "-skipToIIS"]));
         }
