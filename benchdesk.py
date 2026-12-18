@@ -80,6 +80,44 @@ NAV_TABS = {
     "Settings": ("Settings", "settings"),
 }
 MACABRE_TAB_CAPTIONS = {"Builds": "Cultist Builds", "Results": "Results & Rituals", "Settings": "Eldritch Settings"}
+
+
+def activity_status_text(settings=None):
+    """Settings status label: Disconnected / Linked (<discord_id>)."""
+    settings = settings or {}
+    discord_id = str(settings.get("paired_discord_id") or "")
+    if settings.get("paired_token"):
+        return f"Linked ({discord_id})" if discord_id else "Linked"
+    return "Disconnected"
+
+
+def transparency_screen_text():
+    """Exact text of the transparency screen shown before /luna/pair."""
+    return (
+        "Before Luna links to actiVIty, here is exactly what can leave this PC.\n\n"
+        "COLLECTED AND SENT (in scrubbed drafts)\n"
+        "- Hardware class info: GPU model, CPU, RAM, VRAM, OS name and build\n"
+        "- FPS, frametime, and pacing numbers per pass (averages, lows, frame counts)\n"
+        "- Gate receipts (G1-G4) and fair-check status\n"
+        "- Crash flags and scrubbed crash log lines, including module names and error codes\n\n"
+        "NEVER SENT\n"
+        "- Windows usernames, PC names, and home folder paths\n"
+        "- Serial numbers, MAC addresses, and IP addresses\n"
+        "- Unscrubbed logs (everything is scrubbed on this device first)\n"
+        "- Memory dumps (.dmp, .mdmp, .etl, .evtx are stripped at pack time)\n\n"
+        "HOW SCRUBBING WORKS\n"
+        "Private substrings become [folder], [user], or [redacted]; log lines, module "
+        "names, and error codes stay intact. Finished runs save as local scrubbed drafts "
+        "you can preview in full before sending. The server re-scans every upload and "
+        "quarantines anything it flags.\n\n"
+        "VERIFY IT YOURSELF (open source)\n"
+        "- Telemetry schema: docs/TELEMETRY-SCHEMA.md\n"
+        "- Scrub rules: scrub.py (bundled with Luna; also ships standalone in the manual kit)\n"
+        "- Client code: activity_client.py\n\n"
+        "All connection switches default OFF. OFF means zero fetching and zero sending. "
+        "Unlinking in Settings cuts the Luna connection without affecting Discord claims "
+        "or manual kit runs."
+    )
 THEMES = {
     DEFAULT_THEME: Theme(
         Palette(
@@ -469,6 +507,9 @@ class Studio(tk.Tk):
         self.window_icon = self.art.photo("desktop", (64, 64))
         self.iconphoto(True, self.window_icon)
         self.state = self.load_library()
+        core.activity_settings(self.state)  # migrate actiVIty opt-ins, all default OFF
+        self.claimed_assignments = []
+        self.claimed_assignments_error = ""
         for item in self.state.get("projects", []):
             if isinstance(item, dict):
                 core.project_test_kit(item)
@@ -2208,6 +2249,67 @@ class Studio(tk.Tk):
         widget.pack(side="left", fill="both", expand=True)
         return widget
 
+    def claimed_assignments_panel(self):
+        panel = self.card(self.body, "Claimed assignments")
+        panel.pack(fill="x", pady=(0, 11))
+        self.label(panel, "All claiming stays in Discord #tester-claims. Luna runs claimed tests only.",
+                   9, self.palette.muted).pack(anchor="w", pady=(0, 4))
+        settings = core.activity_settings(self.state)
+        header = tk.Frame(panel, bg=self.palette.panel)
+        header.pack(fill="x")
+        self.button(header, "Refresh assignments", self.refresh_claimed_assignments).pack(side="right")
+        if not settings.get("connect_activity") or not settings.get("paired_token"):
+            self.label(header, "Disconnected. Link Luna in Settings to see claimed tests.",
+                       10, self.palette.muted).pack(side="left")
+            self.claimed_assignments = []
+            return panel
+        if self.claimed_assignments_error:
+            self.label(panel, f"Could not fetch assignments: {self.claimed_assignments_error}",
+                       9, self.palette.danger).pack(anchor="w", pady=(4, 0))
+        if not self.claimed_assignments:
+            self.label(panel, "No claimed tests. Claim a build in Discord #tester-claims, then refresh.",
+                       9, self.palette.muted).pack(anchor="w", pady=(4, 0))
+        for assignment in self.claimed_assignments:
+            row = tk.Frame(panel, bg=self.palette.panel)
+            row.pack(fill="x", pady=(4, 0))
+            snapshot = assignment.get("snapshot_tag") or assignment.get("snapshot_commit") or "unpinned"
+            self.label(row, f"{assignment.get('build_label', '')} · {snapshot} · console "
+                            f"{assignment.get('console_label', '')} · {core.claim_countdown_text(assignment)} · "
+                            f"{assignment.get('run_code', '')}", 10, self.palette.text).pack(side="left")
+            self.button(row, "Run Claimed Test",
+                        lambda a=assignment: self.safely(lambda: self.run_claimed_assignment(a))).pack(side="right")
+        return panel
+
+    def refresh_claimed_assignments(self, *, opener=None):
+        settings = core.activity_settings(self.state)
+        if not settings.get("connect_activity"):
+            self.status.set("actiVIty connection is OFF (connect_activity=False); nothing was fetched.")
+            return []
+        try:
+            self.claimed_assignments = core.fetch_claimed_assignments(self.state, opener=opener)
+            self.claimed_assignments_error = ""
+        except Exception as error:
+            self.claimed_assignments = []
+            self.claimed_assignments_error = str(error)
+            self.status.set(f"Could not fetch claimed assignments: {error}")
+            return []
+        core.write_json(core.DATA / "projects.json", self.state)
+        self.status.set(f"Loaded {len(self.claimed_assignments)} claimed test(s).")
+        if self.page == "Builds":
+            self.show("Builds")
+        return self.claimed_assignments
+
+    def run_claimed_assignment(self, assignment, artifact_path=None, expected_sha256="", **kwargs):
+        prepared = core.prepare_claim_run(assignment, artifact_path, expected_sha256, **kwargs)
+        snapshot = prepared["snapshot"]
+        message = (f"Claim prepared: {prepared['run_code']} · profiles "
+                   f"{', '.join(prepared['profile_names'])} · snapshot "
+                   f"{snapshot.get('tag') or snapshot.get('commit') or 'unpinned'} · "
+                   f"SHA-256 {prepared['sha256']['status']} · Defender {prepared['defender']['status']}")
+        self.status.set(message)
+        messagebox.showinfo("Claimed test prepared", message, parent=self)
+        return prepared
+
     def builds(self, *, scan=True):
         self.transfer_card = self.card(self.body)
         title = tk.Frame(self.transfer_card, bg=self.palette.panel)
@@ -2227,6 +2329,7 @@ class Studio(tk.Tk):
         self.transfer_meter.bind("<Configure>", lambda event: slide_meter(event.widget))
         self.refresh_build_transfer()
         if not self.activity:
+            self.claimed_assignments_panel()
             box = self.card(self.body, "Custom build")
             box.pack(fill="both", expand=True)
             _, manifest = core.custom_fields(self.project)
@@ -2256,6 +2359,7 @@ class Studio(tk.Tk):
 
         tools = self.card(self.body, engraved=not self.macabre)
         tools.pack(fill="x", pady=(0, 11))
+        self.claimed_assignments_panel()
         toolbar = tk.Frame(tools, bg=self.palette.panel)
         toolbar.pack(fill="x")
         self.build_filter = tk.StringVar(value=self.find_build)
@@ -3122,6 +3226,160 @@ class Studio(tk.Tk):
         self._editor_apply_state(editor, history["states"][history["pos"]])
         return "break"
 
+    # -- actiVIty connection (all opt-ins default OFF) -------------------------
+
+    def _activity_var(self, name, value):
+        existing = getattr(self, name, None)
+        if existing is not None:
+            existing.set(value)
+            return existing
+        var = tk.BooleanVar(self, value=bool(value)) if isinstance(value, bool) else tk.StringVar(self, value=str(value or ""))
+        setattr(self, name, var)
+        return var
+
+    def _sync_activity_vars(self):
+        settings = core.activity_settings(self.state)
+        self._activity_var("act_connect_var", settings["connect_activity"])
+        self._activity_var("act_screenshots_var", settings["send_screenshots"])
+        self._activity_var("act_auto_send_var", settings["auto_send_runs"])
+        self._activity_var("act_github_updates_var", settings["check_github_updates"])
+        self._activity_var("act_url_var", settings["api_base_url"])
+        self._activity_var("act_code_var", "")
+        self._activity_var("act_device_var", settings["device_label"])
+        self._activity_var("act_status_var", activity_status_text(settings))
+        return settings
+
+    def _read_activity_vars(self):
+        settings = core.activity_settings(self.state)
+        if hasattr(self, "act_connect_var"):
+            settings["connect_activity"] = bool(self.act_connect_var.get())
+            settings["send_screenshots"] = bool(self.act_screenshots_var.get())
+            settings["auto_send_runs"] = bool(self.act_auto_send_var.get())
+            settings["check_github_updates"] = bool(self.act_github_updates_var.get())
+            settings["api_base_url"] = self.act_url_var.get().strip()
+            settings["device_label"] = self.act_device_var.get().strip() or "Luna Desktop"
+        self.state["activity_settings"] = settings
+        return settings
+
+    def _refresh_activity_status(self):
+        var = getattr(self, "act_status_var", None)
+        if var is not None:
+            var.set(activity_status_text(core.activity_settings(self.state)))
+
+    def set_activity_setting(self, key, value):
+        settings = self._read_activity_vars() if hasattr(self, "act_connect_var") else core.activity_settings(self.state)
+        settings[key] = bool(value)
+        self.state["activity_settings"] = settings
+        self.save()
+        self._refresh_activity_status()
+        if key == "check_github_updates" and value:
+            self.maybe_check_app_update()
+
+    def link_activity_clicked(self):
+        return self._link_activity_with_code(
+            self.act_code_var.get().strip() if hasattr(self, "act_code_var") else "",
+            confirm=self.show_transparency_dialog)
+
+    def _link_activity_with_code(self, code, *, confirm=None, opener=None):
+        settings = self._read_activity_vars()
+        if not settings.get("connect_activity"):
+            message = "Turn on 'Connect Luna to actiVIty' first. With it OFF, Luna makes no network requests."
+            self._activity_note(message)
+            return None
+        if not str(code or "").strip():
+            self._activity_note("Paste a one-time pairing code from Discord first.")
+            return None
+        if confirm is not None and not confirm():
+            self._activity_note("Link cancelled. Nothing was sent to actiVIty.")
+            return None
+        try:
+            payload = core.link_activity(self.state, str(code).strip(), transparency_accepted=True, opener=opener)
+        except Exception as error:
+            self._activity_note(f"Link failed: {error}")
+            return None
+        self.save()
+        self._refresh_activity_status()
+        self._activity_note(f"Linked ({settings.get('paired_discord_id', '')}).")
+        return payload
+
+    def _activity_note(self, message):
+        var = getattr(self, "act_status_var", None)
+        if var is not None:
+            var.set(message)
+        status = self.__dict__.get("status")
+        if status is not None:
+            try:
+                status.set(message)
+            except Exception:
+                pass
+
+    def unlink_activity_clicked(self, *, opener=None):
+        self._read_activity_vars()
+        result = core.unlink_activity(self.state, opener=opener)
+        self.save()
+        if hasattr(self, "act_code_var"):
+            self.act_code_var.set("")
+        self._refresh_activity_status()
+        self._activity_note("Unlinked. Discord claims and manual kit runs are unaffected.")
+        return result
+
+    def show_transparency_dialog(self):
+        dialog = tk.Toplevel(self, bg=self.palette.panel, padx=20, pady=16)
+        dialog.title("Link Luna to actiVIty — transparency")
+        dialog.transient(self)
+        dialog.geometry("680x560")
+        self.label(dialog, "What Luna sends (only after you link)", 13, self.palette.text, True).pack(anchor="w")
+        body = tk.Text(dialog, wrap="word", height=22, bg=self.palette.field, fg=self.palette.text,
+                       font=self.font(10), padx=10, pady=8, relief="flat")
+        body.insert("1.0", transparency_screen_text())
+        body.configure(state="disabled")
+        body.pack(fill="both", expand=True, pady=(8, 10))
+        answer = tk.BooleanVar(value=False)
+        row = tk.Frame(dialog, bg=self.palette.panel)
+        row.pack(fill="x")
+        self.button(row, "Cancel", dialog.destroy).pack(side="left")
+        def accept():
+            answer.set(True)
+            dialog.destroy()
+        self.button(row, "Accept and link", accept, True).pack(side="right")
+        dialog.bind("<Escape>", lambda _: dialog.destroy())
+        self.wait_window(dialog)
+        return bool(answer.get())
+
+    def activity_connection_panel(self):
+        panel = self.card(self.body, "actiVIty Connection")
+        panel.pack(fill="x", pady=(0, 10))
+        settings = self._sync_activity_vars()
+        self.label(panel, "Linking is opt-in. Everything defaults OFF: with Connect OFF, Luna makes zero "
+                          "requests to actiVIty or GitHub.", 9, self.palette.muted).pack(anchor="w", pady=(0, 6))
+        toggles = (
+            ("act_connect_var", "connect_activity", "Connect Luna to actiVIty (master switch)"),
+            ("act_screenshots_var", "send_screenshots", "Send screenshots with results"),
+            ("act_auto_send_var", "auto_send_runs", "Auto-send finished runs (retry only inside this opt-in)"),
+            ("act_github_updates_var", "check_github_updates", "Check Luna for updates on GitHub"),
+        )
+        for var_name, key, caption in toggles:
+            var = getattr(self, var_name)
+            ttk.Checkbutton(panel, text=caption, variable=var,
+                            command=lambda k=key, v=var: self.safely(lambda: self.set_activity_setting(k, v.get()))
+                            ).pack(anchor="w", pady=(0, 3))
+        for caption, var_name in (("Server API URL", "act_url_var"), ("Device label", "act_device_var"),
+                                  ("One-time pairing code (from Discord, valid 10 minutes)", "act_code_var")):
+            row = tk.Frame(panel, bg=self.palette.panel)
+            row.pack(fill="x", pady=(4, 0))
+            self.label(row, caption, 9, self.palette.muted, True).pack(side="left", padx=(0, 8))
+            tk.Entry(row, textvariable=getattr(self, var_name), width=44, bg=self.palette.field,
+                     fg=self.palette.text, insertbackground=self.palette.text, relief="flat").pack(side="left", fill="x", expand=True)
+        actions = tk.Frame(panel, bg=self.palette.panel)
+        actions.pack(fill="x", pady=(8, 0))
+        self.button(actions, "Link to actiVIty", self.link_activity_clicked, True).pack(side="left")
+        self.button(actions, "Unlink", self.unlink_activity_clicked).pack(side="left", padx=7)
+        tk.Label(actions, textvariable=self.act_status_var, bg=self.palette.panel,
+                 fg=self.palette.text, anchor="w").pack(side="left", padx=10)
+        self.label(panel, "Open schema: docs/TELEMETRY-SCHEMA.md and scrub rules: scrub.py (bundled with Studio).",
+                   9, self.palette.muted).pack(anchor="w", pady=(6, 0))
+        return panel
+
     def settings(self, editor_view=None):
         panel = self.card(self.body, "Output and tools", engraved=not self.macabre)
         panel.pack(fill="x", pady=(0, 10))
@@ -3187,6 +3445,7 @@ class Studio(tk.Tk):
         if self.macabre:
             self.button(preference_row, "Check for updates", lambda: self.check_app_update(manual=True)).pack(
                 anchor="w", pady=(5, 0))
+        self.activity_connection_panel()
         box = self.card(self.body, engraved=not self.macabre)
         box.pack(fill="both", expand=True)
         files_bar = tk.Frame(box, bg=self.palette.panel)
@@ -3276,11 +3535,16 @@ class Studio(tk.Tk):
 
     def maybe_check_app_update(self):
         self.app_update_timer = None
-        if self.auto_update:
+        if self.auto_update and core.github_updates_enabled(self.state):
             self.check_app_update(manual=False)
             self.app_update_timer = self.after(15 * 60 * 1000, self.maybe_check_app_update)
 
     def check_app_update(self, manual=False):
+        if not core.github_updates_enabled(self.state):
+            if manual:
+                self.status.set("GitHub update checks are OFF. Enable 'Check Luna for updates on GitHub' "
+                                "in the actiVIty Connection section of Settings.")
+            return
         if self.app_update_checking or self.app_update_downloading:
             if manual:
                 self.status.set("Already checking for app updates")
@@ -3297,7 +3561,8 @@ class Studio(tk.Tk):
 
         def worker():
             try:
-                info = core.check_app_update(channel=getattr(self, "update_channel", "stable"))
+                info = core.check_app_update(channel=getattr(self, "update_channel", "stable"),
+                                             github_updates_enabled=core.github_updates_enabled(self.state))
             except Exception as error:
                 self.app_update_queue.put(("check_error", manual, str(error)))
             else:
@@ -3306,6 +3571,9 @@ class Studio(tk.Tk):
         threading.Thread(target=worker, daemon=True).start()
 
     def start_app_update_download(self, info, auto_prompt=False):
+        if not core.github_updates_enabled(self.state):
+            self.status.set("GitHub update checks are OFF (check_github_updates=False); download skipped.")
+            return
         if self.app_update_downloading:
             return
         if not getattr(sys, "frozen", False):
@@ -3321,7 +3589,8 @@ class Studio(tk.Tk):
 
         def worker():
             try:
-                path = core.download_app_update(info, progress=on_progress)
+                path = core.download_app_update(info, progress=on_progress,
+                                                github_updates_enabled=core.github_updates_enabled(self.state))
             except Exception as error:
                 self.app_update_queue.put(("download_error", auto_prompt, str(error)))
             else:
@@ -3721,10 +3990,43 @@ class Studio(tk.Tk):
             self.last_failed_run = result.get("failed_run_dir", "")
             self.show_fairbench_failed(result)
             result["ui_status"] = ("FairBench cancelled" if result.get("status") == "CANCELLED" else "FairBench invalid")
+        self._save_fairbench_draft(result, run_info, project)
         project["fairbench_last"] = {key: result.get(key, "") for key in
                                      ("status", "zip_path", "failed_run_dir", "reason", "log", "ui_status")}
         core.write_json(core.DATA / "projects.json", self.state)
         return result
+
+    def _save_fairbench_draft(self, result, run_info, project):
+        """Save the finished run as a local scrubbed draft (sends only under auto-send opt-in)."""
+        try:
+            source = result.get("imported_zip") or result.get("zip_path") or result.get("failed_run_dir")
+            if not source or not Path(source).exists():
+                return None
+            settings = core.activity_settings(self.state)
+            crashed = result.get("status") != "COMPLETED"
+            profile = str((run_info or {}).get("profile") or "")
+            console = "X" if profile.endswith("x") else "S" if profile.endswith("s") else ""
+            run_code = str(project.get("code") or "")
+            claimed = None
+            if run_code:
+                claimed = next((a for a in getattr(self, "claimed_assignments", [])
+                                if a.get("run_code") == run_code), None)
+            seed = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(source).stem).strip("-._") or "run"
+            draft = core.build_scrubbed_draft(
+                source, run_code=run_code, console=console,
+                claimed_console=(claimed or {}).get("console") if claimed else None,
+                expires_at=(claimed or {}).get("expires_at") if claimed else None,
+                crashed=crashed, settings=settings, draft_id=f"fairbench-{seed}")
+            result["scrubbed_draft_id"] = draft["draft_id"]
+            if settings.get("connect_activity") and settings.get("auto_send_runs"):
+                core.send_draft(draft, self.state)
+            return draft
+        except Exception as error:
+            try:
+                self.status.set(f"Scrubbed draft was not created: {error}")
+            except Exception:
+                pass
+            return None
 
     def show_fairbench_failed(self, result):
         dialog = tk.Toplevel(self, bg=self.palette.panel, padx=20, pady=16)
@@ -3993,6 +4295,97 @@ class Studio(tk.Tk):
         dialog.bind("<Escape>", lambda _: dialog.destroy())
         self.wait_window(dialog)
 
+    def scrubbed_drafts_panel(self):
+        panel = self.card(self.body, "Scrubbed drafts")
+        panel.pack(fill="x", pady=(10, 0))
+        try:
+            if self.fairbench:
+                core.ensure_crash_drafts(self.project, settings=core.activity_settings(self.state))
+            drafts = core.list_drafts()
+        except Exception as error:
+            drafts = []
+            self.label(panel, f"Could not load drafts: {error}", 9, self.palette.danger).pack(anchor="w")
+        self.label(panel, "Drafts are scrubbed on this device first. Preview every file before sending. "
+                          "Expired unsent drafts are dead unless a Lead accepts a late override in Discord.",
+                   9, self.palette.muted).pack(anchor="w", pady=(0, 4))
+        header = tk.Frame(panel, bg=self.palette.panel)
+        header.pack(fill="x")
+        self.button(header, "Batch Send Pending", self.batch_send_drafts_clicked, True).pack(side="right")
+        self.button(header, "Refresh drafts", lambda: self.show("Results")).pack(side="right", padx=7)
+        if not drafts:
+            self.label(panel, "No scrubbed drafts yet. Finished runs and failed-run crash evidence land here.",
+                       9, self.palette.muted).pack(anchor="w", pady=(4, 0))
+        for draft in drafts[:20]:
+            row = tk.Frame(panel, bg=self.palette.panel)
+            row.pack(fill="x", pady=(4, 0))
+            expiry = core.claim_countdown_text(draft) if draft.get("expires_at") else "no claim expiry"
+            self.label(row, f"{draft.get('draft_id', '')} · {draft.get('run_code') or 'no run code'} · "
+                            f"console {draft.get('claimed_console') or draft.get('console') or '—'} · "
+                            f"{draft.get('status', 'pending')} · {core.draft_replacement_summary(draft)} · "
+                            f"send-by: {expiry}", 10, self.palette.text).pack(side="left")
+            self.button(row, "Preview Scrubbed Files",
+                        lambda d=draft: self.safely(lambda: self.preview_scrubbed_draft(d))).pack(side="right")
+            self.button(row, "Send Draft",
+                        lambda d=draft: self.safely(lambda: self.send_draft_clicked(d)),
+                        primary=True).pack(side="right", padx=7)
+        sent = core.read_sent_log(limit=5)
+        if sent:
+            lines = "\n".join(f"{e.get('sent_at', '')} · {e.get('run_code', '')} · "
+                              f"{e.get('draft_id', '')} · HTTP {e.get('status', '')}" for e in sent)
+            self.label(panel, f"Sent log (latest first):\n{lines}", 9, self.palette.muted).pack(anchor="w", pady=(8, 0))
+        else:
+            self.label(panel, "Sent log: empty", 9, self.palette.muted).pack(anchor="w", pady=(8, 0))
+        return panel
+
+    def preview_scrubbed_draft(self, draft):
+        dialog = tk.Toplevel(self, bg=self.palette.panel, padx=20, pady=16)
+        dialog.title(f"Scrubbed draft {draft.get('draft_id', '')}")
+        dialog.transient(self)
+        dialog.geometry("820x620")
+        self.label(dialog, f"{draft.get('status', '')} · {core.draft_replacement_summary(draft)} · "
+                           f"total replacements: {draft.get('total_replacements', 0)}",
+                   11, self.palette.text, True).pack(anchor="w", pady=(0, 8))
+        body = tk.Text(dialog, wrap="word", bg=self.palette.field, fg=self.palette.text,
+                       font=self.font(10, family="Consolas")[:2], padx=10, pady=8, relief="flat")
+        chunks = []
+        for name, entry in (draft.get("files") or {}).items():
+            chunks.append(f"===== {name} ({entry.get('count', 0)} replacements) =====\n")
+            content = entry.get("content")
+            chunks.append(content if content is not None else "[binary file kept as-is; no text preview]\n")
+            chunks.append("\n")
+        if draft.get("stripped_files"):
+            chunks.append(f"Stripped (never sent): {', '.join(draft['stripped_files'])}\n")
+        body.insert("1.0", "".join(chunks) or "No files in this draft.")
+        body.pack(fill="both", expand=True)
+        actions = tk.Frame(dialog, bg=self.palette.panel)
+        actions.pack(fill="x", pady=(10, 0))
+        self.button(actions, "Close", dialog.destroy).pack(side="right")
+        dialog.bind("<Escape>", lambda _: dialog.destroy())
+        return dialog
+
+    def send_draft_clicked(self, draft, *, upload_fn=None, opener=None):
+        result = core.send_draft(draft, self.state, upload_fn=upload_fn, opener=opener)
+        status = result.get("draft", {}).get("status", "")
+        if result.get("quarantined"):
+            messagebox.showwarning("Draft quarantined",
+                                   f"The server quarantined this draft (PII double-check): "
+                                   f"{result.get('pii_hits')}. Fix the draft locally and resend.", parent=self)
+        elif result.get("blocked") == "dead_expired":
+            messagebox.showwarning("Draft expired", result.get("error", ""), parent=self)
+        elif result.get("ok"):
+            self.status.set(f"Draft sent ({status}).")
+        else:
+            self.status.set(f"Send failed: {result.get('error') or result.get('blocked') or 'unknown error'}")
+        self.show("Results")
+        return result
+
+    def batch_send_drafts_clicked(self, *, upload_fn=None, opener=None):
+        result = core.batch_send_pending(self.state, upload_fn=upload_fn, opener=opener)
+        self.status.set(f"Batch send: {result['sent']} sent, {result['failed']} failed, "
+                        f"{result['skipped']} skipped.")
+        self.show("Results")
+        return result
+
     def result_page(self):
         self.records = core.results(self.project)
         if self.records and self.macabre:
@@ -4082,6 +4475,7 @@ class Studio(tk.Tk):
             control.bind("<<ComboboxSelected>>", self.update_results)
         self.result_rows.bind("<<TreeviewSelect>>", lambda _: self.draw())
         self.chart.bind("<Configure>", lambda _: self.draw())
+        self.scrubbed_drafts_panel()
         self.update_results()
 
     def macabre_result_summary(self, latest):

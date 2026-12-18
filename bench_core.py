@@ -24,9 +24,12 @@ import urllib.request
 import uuid
 import zipfile
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
+
+import activity_client
+import scrub
 
 APP_VERSION = '0.3.0'
 APP_REPO = "ScikuVRC/luna-benchmark-studio"
@@ -245,15 +248,94 @@ def locate_kit(candidates):
     raise ValueError("No actiVIty kit, FairBench kit or benchkit.json was found at the top of the import.")
 
 
+def _as_bool(value, default=False):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("1", "true", "yes", "on"):
+            return True
+        if text in ("0", "false", "no", "off", ""):
+            return False
+        return default
+    if value is None:
+        return default
+    return bool(value)
+
+
+def default_activity_settings():
+    """actiVIty connection opt-ins. Every switch defaults OFF (see docs/TELEMETRY-SCHEMA.md)."""
+    return {
+        "connect_activity": False,
+        "send_screenshots": False,
+        "auto_send_runs": False,
+        "check_github_updates": False,
+        "api_base_url": "",
+        "paired_token": "",
+        "paired_discord_id": "",
+        "device_label": "Luna Desktop",
+        "transparency_accepted": False,
+    }
+
+
+ACTIVITY_SETTINGS_DEFAULTS = default_activity_settings()
+
+
+def activity_settings(state=None):
+    """Return the merged activity_settings dict for a Studio state (or defaults).
+
+    Missing keys are filled from the all-OFF defaults so older projects.json
+    files migrate without enabling anything. When ``state`` is a dict the
+    merged settings are stored back under ``state["activity_settings"]``.
+    """
+    merged = default_activity_settings()
+    stored = state.get("activity_settings") if isinstance(state, dict) else None
+    if isinstance(stored, dict):
+        for key in merged:
+            if key in stored:
+                merged[key] = stored[key]
+    for key in ACTIVITY_SETTINGS_DEFAULTS:
+        if key in ("api_base_url", "paired_token", "paired_discord_id", "device_label"):
+            merged[key] = str(merged[key] or "")
+        else:
+            merged[key] = _as_bool(merged[key], False)
+    if not merged["device_label"]:
+        merged["device_label"] = "Luna Desktop"
+    if isinstance(state, dict):
+        state["activity_settings"] = merged
+    return merged
+
+
+def _settings_view(settings_or_state=None):
+    """Accept a full Studio state, an activity_settings dict, or None."""
+    if isinstance(settings_or_state, dict) and isinstance(settings_or_state.get("activity_settings"), dict):
+        return activity_settings(settings_or_state)
+    if isinstance(settings_or_state, dict):
+        merged = default_activity_settings()
+        for key in merged:
+            if key in settings_or_state:
+                merged[key] = settings_or_state[key]
+        # Reuse coercion rules by round-tripping through a scratch state.
+        return activity_settings({"activity_settings": merged})
+    return default_activity_settings()
+
+
+def github_updates_enabled(settings_or_state=None):
+    """GitHub release update checks run only behind the explicit opt-in."""
+    return bool(_settings_view(settings_or_state).get("check_github_updates", False))
+
+
 def initial_state():
     DATA.mkdir(parents=True, exist_ok=True)
     path = DATA / "projects.json"
     stored = read_json(path)
     if stored is not None:
+        activity_settings(stored)  # migrate activity opt-ins, all default OFF
         return stored
     bundled = import_kit(BUNDLE, "actiVIty FAIRkit", keep_activity=True)
     example = bundled if WINDOWS else create_custom_kit("Linux benchmark")
-    state = {"active": 0, "projects": [example], "collector_root": bundled["root"]}
+    state = {"active": 0, "projects": [example], "collector_root": bundled["root"],
+             "activity_settings": default_activity_settings()}
     write_json(path, state)
     return state
 
@@ -3802,6 +3884,650 @@ def scan_malware_defender(target, timeout=180):
 
 
 # ---------------------------------------------------------------------------
+# actiVIty connection: claimed assignments, claim-run preparation, and
+# on-device scrubbed drafts. Everything here is opt-in (see
+# docs/TELEMETRY-SCHEMA.md): with connect_activity OFF no socket is opened.
+# ---------------------------------------------------------------------------
+
+DRAFT_STATUSES = frozenset({"pending", "sent", "dead_expired", "quarantined", "override_needed"})
+DRAFT_DUMP_EXTS = frozenset({".dmp", ".mdmp", ".etl", ".evtx"})
+SCREENSHOT_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
+_SENT_LOG_NAME = "sent-log.json"
+
+
+def _epoch_of(value):
+    """Epoch seconds for an expires_at value (ISO string, epoch number, or datetime)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, datetime):
+        moment = value if value.tzinfo else value.astimezone()
+        return moment.timestamp()
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    try:
+        parsed = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+    except ValueError:
+        return None
+    if not parsed.tzinfo:
+        parsed = parsed.astimezone()
+    return parsed.timestamp()
+
+
+def _iso_of(value):
+    epoch = _epoch_of(value)
+    if epoch is None:
+        return str(value) if value not in (None, "") else None
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).astimezone().isoformat()
+
+
+def _now_epoch(now=None):
+    if now is None:
+        return datetime.now().timestamp()
+    if isinstance(now, datetime):
+        return _epoch_of(now)
+    epoch = _epoch_of(now)
+    return epoch if epoch is not None else datetime.now().timestamp()
+
+
+def expand_claim_consoles(console):
+    """Claim console value -> ['S'], ['X'], or ['S', 'X'] (BOTH / S+X / lists)."""
+    if isinstance(console, (list, tuple, set)):
+        out = []
+        for item in console:
+            for token in expand_claim_consoles(item):
+                if token not in out:
+                    out.append(token)
+        return out
+    text = str(console or "").strip().upper()
+    if text in ("BOTH", "S+X", "SX", "X+S", "ALL"):
+        return ["S", "X"]
+    if text in ("S", "SERIES-S", "SERIES S", "SCARLETT_S"):
+        return ["S"]
+    if text in ("X", "SERIES-X", "SERIES X", "SCARLETT_X"):
+        return ["X"]
+    return []
+
+
+def claim_console_label(console):
+    consoles = console if isinstance(console, list) else expand_claim_consoles(console)
+    if consoles == ["S", "X"]:
+        return "S+X"
+    return consoles[0] if consoles else ""
+
+
+def normalize_assignment(raw):
+    """Normalize one /luna/assignments entry; keep server fields, add derived ones."""
+    raw = raw if isinstance(raw, dict) else {}
+    consoles = expand_claim_consoles(raw.get("console") or raw.get("consoles") or raw.get("claimed_console"))
+    owner, repo = str(raw.get("owner") or ""), str(raw.get("repo") or "")
+    out = dict(raw)
+    out.update({
+        "claim_id": raw.get("claim_id", ""),
+        "build_id": raw.get("build_id", ""),
+        "owner": owner,
+        "repo": repo,
+        "repo_url": str(raw.get("repo_url") or ""),
+        "build_label": f"{owner}/{repo}" if owner or repo else str(raw.get("build_label") or ""),
+        "console": raw.get("console", ""),
+        "consoles": consoles,
+        "console_label": claim_console_label(consoles),
+        "run_code": str(raw.get("run_code") or ""),
+        "snapshot_tag": str(raw.get("snapshot_tag") or ""),
+        "snapshot_commit": str(raw.get("snapshot_commit") or ""),
+        "expires_at": raw.get("expires_at"),
+        "expires_at_iso": _iso_of(raw.get("expires_at")),
+    })
+    return out
+
+
+def claim_countdown_text(assignment, now=None):
+    """Human countdown to a claim/draft expiry ('expires in 3h 12m', 'expired')."""
+    epoch = _epoch_of((assignment or {}).get("expires_at"))
+    if epoch is None:
+        return "no expiry set"
+    remaining = int(epoch - _now_epoch(now))
+    if remaining <= 0:
+        return "expired"
+    days, remaining = divmod(remaining, 86400)
+    hours, remaining = divmod(remaining, 3600)
+    minutes, seconds = divmod(remaining, 60)
+    parts = []
+    if days:
+        parts.append(f"{days}d")
+    if hours:
+        parts.append(f"{hours}h")
+    if minutes or not parts:
+        parts.append(f"{minutes}m")
+    if not days and not hours and seconds and minutes < 1:
+        parts.append(f"{seconds}s")
+    return "expires in " + " ".join(parts)
+
+
+def assignments_from_payload(payload):
+    """Claimed tests only: exactly what the server assignment feed returned."""
+    if not isinstance(payload, dict):
+        return []
+    items = payload.get("assignments") or []
+    return [normalize_assignment(item) for item in items if isinstance(item, dict)]
+
+
+def fetch_claimed_assignments(settings_or_state=None, *, opener=None, timeout=10):
+    """Fetch claimed assignments for the linked tester. Opt-in gated."""
+    settings = _settings_view(settings_or_state)
+    if not settings.get("connect_activity"):
+        raise activity_client.OptInRequired(
+            "actiVIty connection is OFF (connect_activity=False); refusing to fetch assignments.")
+    if not settings.get("api_base_url") or not settings.get("paired_token"):
+        raise ValueError("Link Luna to actiVIty in Settings before fetching claimed assignments.")
+    payload = activity_client.fetch_assignments(
+        settings["api_base_url"], settings["paired_token"], settings=settings,
+        connect_activity=True, timeout=timeout, opener=opener)
+    if isinstance(settings_or_state, dict) and isinstance(settings_or_state.get("activity_settings"), dict):
+        if payload.get("discord_id"):
+            settings_or_state["activity_settings"]["paired_discord_id"] = str(payload["discord_id"])
+    return assignments_from_payload(payload)
+
+
+def link_activity(state, code, *, base_url=None, device_label=None, transparency_accepted=False, opener=None):
+    """Redeem a one-time pairing code. Requires opt-in + transparency acceptance."""
+    settings = activity_settings(state if isinstance(state, dict) else {})
+    if not settings.get("connect_activity"):
+        raise activity_client.OptInRequired(
+            "actiVIty connection is OFF (connect_activity=False); refusing to link.")
+    if not (transparency_accepted or settings.get("transparency_accepted")):
+        raise activity_client.TransparencyRequired(
+            "Transparency screen must be accepted before linking Luna to actiVIty.")
+    base = str(base_url or settings.get("api_base_url") or "").strip()
+    if not base:
+        raise ValueError("Enter the actiVIty server URL in Settings first.")
+    payload = activity_client.pair(
+        base, str(code or ""), str(device_label or settings.get("device_label") or "Luna Desktop"),
+        settings=settings, connect_activity=True, transparency_accepted=True, opener=opener)
+    settings["api_base_url"] = base
+    settings["paired_token"] = str(payload.get("token") or "")
+    settings["paired_discord_id"] = str(payload.get("discord_id") or "")
+    settings["transparency_accepted"] = True
+    if isinstance(state, dict):
+        state["activity_settings"] = settings
+    return payload
+
+
+def unlink_activity(state, *, opener=None):
+    """Best-effort server unlink (only when connect_activity ON); always clears locally."""
+    settings = activity_settings(state if isinstance(state, dict) else {})
+    result = {"unlinked": True, "local_only": True}
+    if settings.get("connect_activity") and settings.get("paired_token") and settings.get("api_base_url"):
+        try:
+            payload = activity_client.unlink(
+                settings["api_base_url"], settings["paired_token"], settings=settings,
+                connect_activity=True, opener=opener)
+            result = {"unlinked": True, "local_only": False, "server": payload}
+        except Exception as error:  # best-effort: local unlink still happens
+            result["server_error"] = str(error)
+    settings["paired_token"] = ""
+    settings["paired_discord_id"] = ""
+    settings["transparency_accepted"] = False
+    if isinstance(state, dict):
+        state["activity_settings"] = settings
+    return result
+
+
+def verify_sha256(path, expected_sha256=""):
+    """Verify a file against an expected SHA-256. Returns a status dict."""
+    expected = normalize_sha256(expected_sha256).lower() if str(expected_sha256 or "").strip() else ""
+    target = Path(path) if path else None
+    if target is None or not target.is_file():
+        return {"path": str(target or ""), "expected": expected, "actual": "",
+                "status": "missing", "ok": False, "verified": False}
+    actual = file_sha256(target).lower()
+    if not expected:
+        status = "unpinned"
+    elif actual == expected:
+        status = "verified"
+    else:
+        status = "mismatch"
+    return {"path": str(target), "expected": expected, "actual": actual,
+            "status": status, "ok": status == "verified", "verified": status == "verified"}
+
+
+def build_defender_scan_command(path, defender=None):
+    """MpCmdRun scan command for a file, or None when Defender is unavailable."""
+    exe = Path(defender) if defender else find_defender()
+    if exe is None:
+        return None
+    return [str(exe), "-Scan", "-ScanType", "3", "-File", str(path), "-DisableRemediation"]
+
+
+def run_defender_scan(path, *, defender_runner=None):
+    """Windows Defender scan with graceful skipped status off Windows / without Defender."""
+    command = build_defender_scan_command(path) if WINDOWS else None
+    if not WINDOWS:
+        return {"status": "skipped", "path": str(path), "command": command,
+                "detail": "Windows Defender scan is only available on Windows.", "output": ""}
+    if command is None:
+        return {"status": "skipped", "path": str(path), "command": None,
+                "detail": "Windows Defender (MpCmdRun.exe) was not found.", "output": ""}
+    if defender_runner is not None:
+        outcome = defender_runner(list(command))
+        if isinstance(outcome, dict):
+            status = str(outcome.get("status") or "error")
+            if status == "unavailable":
+                status = "skipped"
+            return {"status": status, "path": str(path), "command": command,
+                    "detail": str(outcome.get("detail") or status),
+                    "output": str(outcome.get("output") or "")}
+        if isinstance(outcome, (list, tuple)) and len(outcome) == 2:
+            status, detail = _classify_defender_result(int(outcome[0]), str(outcome[1]))
+            return {"status": status, "path": str(path), "command": command,
+                    "detail": detail, "output": str(outcome[1])}
+        returncode = int(getattr(outcome, "returncode", 1))
+        combined = "\n".join(str(p) for p in (getattr(outcome, "stdout", ""), getattr(outcome, "stderr", "")) if p)
+        status, detail = _classify_defender_result(returncode, combined)
+        return {"status": status, "path": str(path), "command": command,
+                "detail": detail, "output": combined}
+    result = scan_malware_defender(path)
+    status = "skipped" if result["status"] == "unavailable" else result["status"]
+    return {"status": status, "path": str(path), "command": command,
+            "detail": result.get("detail", ""), "output": result.get("output", "")}
+
+
+def resolve_claim_snapshot(assignment):
+    """Pin the claimed release snapshot (commit preferred, tag fallback)."""
+    item = normalize_assignment(assignment)
+    ref = item.get("snapshot_commit") or item.get("snapshot_tag") or ""
+    return {"tag": item.get("snapshot_tag", ""), "commit": item.get("snapshot_commit", ""),
+            "ref": ref, "repo_url": item.get("repo_url", ""), "owner": item.get("owner", ""),
+            "repo": item.get("repo", ""), "build_label": item.get("build_label", "")}
+
+
+def claim_launch_profiles(assignment):
+    """Per-console launch profiles: S-only, X-only, or both, never the other console."""
+    item = normalize_assignment(assignment)
+    return [{"console": console, "profile": f"series-{console.lower()}",
+             "run_code": item.get("run_code", ""),
+             "launch_args": {"Profile": f"series-{console.lower()}", "RunCode": item.get("run_code", "")}}
+            for console in item.get("consoles", [])]
+
+
+def prepare_claim_run(assignment, artifact_path=None, expected_sha256="", *, download=None,
+                      download_url="", run_defender=True, defender_runner=None, project=None):
+    """Prepare a claimed test run: pin snapshot, verify SHA-256, Defender scan,
+    inject the claim run code, and produce per-console launch profiles."""
+    item = normalize_assignment(assignment)
+    if not item.get("consoles"):
+        raise ValueError("Claimed assignment has no recognised console (expected S, X, or S+X).")
+    artifact = str(artifact_path or "")
+    if not artifact and download is not None:
+        url = download_url or str(item.get("download_url") or item.get("url") or "")
+        if url:
+            artifact = str(download(url) or "")
+    sha = verify_sha256(artifact, expected_sha256 or item.get("sha256") or item.get("expected_sha256") or "") \
+        if artifact else {"path": "", "expected": "", "actual": "", "status": "unpinned",
+                          "ok": False, "verified": False}
+    if sha["status"] == "mismatch":
+        raise ValueError(f"SHA-256 mismatch for claimed snapshot artifact: {artifact}")
+    if run_defender and artifact:
+        defender = run_defender_scan(artifact, defender_runner=defender_runner)
+    else:
+        defender = {"status": "skipped", "path": artifact, "command": None,
+                    "detail": "No artifact to scan." if not artifact else "Defender scan disabled.",
+                    "output": ""}
+    if defender.get("status") == "threat":
+        raise ValueError(f"Windows Defender reported a threat in the claimed snapshot: {artifact}")
+    run_code = item.get("run_code", "")
+    return {
+        "assignment": item,
+        "run_code": run_code,
+        "consoles": item["consoles"],
+        "console_label": item["console_label"],
+        "profiles": claim_launch_profiles(item),
+        "profile_names": [p["profile"] for p in claim_launch_profiles(item)],
+        "snapshot": resolve_claim_snapshot(item),
+        "artifact_path": artifact,
+        "sha256": sha,
+        "defender": defender,
+        "environment": {"ACTIVITY_RUN_CODE": run_code, "LUNA_RUN_CODE": run_code},
+    }
+
+
+def drafts_root(data_dir=None):
+    return (Path(data_dir) / "drafts") if data_dir else (DATA / "drafts")
+
+
+def _draft_dir(draft_id, data_dir=None):
+    return drafts_root(data_dir) / str(draft_id)
+
+
+def _manifest_path(draft_id, data_dir=None):
+    return _draft_dir(draft_id, data_dir) / "manifest.json"
+
+
+def save_draft(draft, data_dir=None):
+    folder = _draft_dir(draft["draft_id"], data_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    write_json(folder / "manifest.json", draft)
+    return draft
+
+
+def load_draft(draft_id, data_dir=None):
+    return read_json(_manifest_path(draft_id, data_dir))
+
+
+def draft_is_expired(draft, now=None):
+    epoch = _epoch_of((draft or {}).get("expires_at"))
+    return epoch is not None and epoch < _now_epoch(now)
+
+
+def refresh_draft_expiry(draft, now=None, *, data_dir=None, persist=True):
+    """Flip an unsent pending draft past its claim expiry to dead_expired."""
+    if draft and draft.get("status") == "pending" and draft_is_expired(draft, now):
+        draft["status"] = "dead_expired"
+        if persist:
+            save_draft(draft, data_dir)
+    return draft
+
+
+def list_drafts(data_dir=None, now=None):
+    root = drafts_root(data_dir)
+    if not root.is_dir():
+        return []
+    drafts = []
+    for folder in sorted(root.iterdir()):
+        if folder.is_dir():
+            manifest = read_json(folder / "manifest.json")
+            if isinstance(manifest, dict) and manifest.get("draft_id"):
+                drafts.append(refresh_draft_expiry(manifest, now, data_dir=data_dir))
+    drafts.sort(key=lambda d: str(d.get("created_at") or ""), reverse=True)
+    return drafts
+
+
+def draft_replacement_counts(draft):
+    totals = {}
+    for entry in (draft or {}).get("files", {}).values():
+        if isinstance(entry, dict):
+            for key, value in (entry.get("counts") or {}).items():
+                totals[key] = totals.get(key, 0) + int(value or 0)
+    return totals
+
+
+_REPLACEMENT_LABELS = {
+    "folder_paths": "paths redacted",
+    "user_fields": "usernames redacted",
+    "emails": "emails redacted",
+    "tokens": "tokens redacted",
+    "network_ids": "network ids redacted",
+}
+
+
+def draft_replacement_summary(draft):
+    totals = draft_replacement_counts(draft)
+    parts = [f"{totals[key]} {_REPLACEMENT_LABELS[key]}" for key in _REPLACEMENT_LABELS if totals.get(key)]
+    return ", ".join(parts) if parts else "no replacements"
+
+
+def _draft_source_entries(source):
+    source = Path(source)
+    if source.is_dir():
+        entries = []
+        for item in sorted(source.rglob("*")):
+            if item.is_file():
+                entries.append((item.relative_to(source).as_posix(), item.read_bytes()))
+        return entries, "folder"
+    if source.is_file() and source.suffix.lower() == ".zip":
+        entries = []
+        with zipfile.ZipFile(source) as archive:
+            for info in archive.infolist():
+                if not info.is_dir():
+                    entries.append((scrub._sanitize_zip_member_name(info.filename), archive.read(info)))
+        return entries, "zip"
+    if source.is_file():
+        return [(source.name, source.read_bytes())], "file"
+    raise FileNotFoundError(f"Draft source not found: {source}")
+
+
+def build_scrubbed_draft(source, *, run_code="", console="", claimed_console=None, expires_at=None,
+                         crashed=False, send_screenshots=None, settings=None, draft_id=None,
+                         data_dir=None, now=None):
+    """Build and persist a scrubbed on-device draft from a run ZIP or folder.
+
+    Runs scrub.py rules locally, strips dumps (always) and screenshots
+    (unless send_screenshots is explicitly True), computes per-file
+    replacement counts, saves under drafts/<draft_id>/, and runs a pre-send
+    scan_payload_for_pii check before anything can be uploaded.
+    """
+    settings_view = _settings_view(settings)
+    if send_screenshots is None:
+        send_screenshots = bool(settings_view.get("send_screenshots", False))
+    send_screenshots = bool(send_screenshots)
+    entries, source_kind = _draft_source_entries(source)
+    consoles = expand_claim_consoles(claimed_console or console)
+    files = {}
+    stripped = []
+    archive_entries = []
+    pc_info = {}
+    total = 0
+    for name, data in entries:
+        ext = Path(name).suffix.lower()
+        base = Path(name).name.lower()
+        if ext in DRAFT_DUMP_EXTS:
+            stripped.append(name)
+            continue
+        if ext in SCREENSHOT_EXTS and not send_screenshots:
+            stripped.append(name)
+            continue
+        counts = {}
+        content = None
+        out_data = data
+        if ext == ".zip":
+            try:
+                scrubbed, report = scrub.scrub_zip_bytes(data)
+                out_data = scrubbed
+                for sub in report.values():
+                    for key, value in sub.items():
+                        counts[key] = counts.get(key, 0) + int(value or 0)
+            except ValueError:
+                stripped.append(name)
+                continue
+        elif base == "pc-info.json":
+            text = scrub._decode_text_bytes(data)
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                cleaned, counts = scrub.scrub_pc_info(parsed)
+                pc_info = cleaned
+                content = json.dumps(cleaned, indent=2, ensure_ascii=False)
+            else:
+                content, counts = scrub.scrub_text(text)
+            out_data = content.encode("utf-8")
+        elif ext in scrub.TEXT_EXTS or data.startswith((b"\xff\xfe", b"\xfe\xff")) \
+                or (ext not in scrub.BINARY_EXTS and b"\x00" not in data[:512]):
+            content, counts = scrub.scrub_text(scrub._decode_text_bytes(data))
+            out_data = content.encode("utf-8")
+        count = sum(int(v or 0) for v in counts.values())
+        total += count
+        files[name] = {"count": count, "counts": dict(counts), "content": content}
+        archive_entries.append((name, out_data))
+    created = datetime.fromtimestamp(_now_epoch(now)).astimezone().isoformat()
+    identifier = str(draft_id or f"draft-{uuid.uuid4().hex[:12]}")
+    identifier = re.sub(r"[^A-Za-z0-9._-]+", "-", identifier).strip("-._") or f"draft-{uuid.uuid4().hex[:12]}"
+    payload = {
+        "files": {name: entry["content"] for name, entry in files.items() if entry.get("content") is not None},
+        "entries": sorted(files),
+        "stripped": list(stripped),
+        "source_kind": source_kind,
+    }
+    manifest = {
+        "draft_id": identifier,
+        "status": "dead_expired" if _epoch_of(expires_at) is not None and _epoch_of(expires_at) < _now_epoch(now) else "pending",
+        "created_at": created,
+        "run_code": str(run_code or ""),
+        "console": consoles[0] if consoles else str(console or ""),
+        "consoles": consoles,
+        "claimed_console": claim_console_label(consoles),
+        "expires_at": _iso_of(expires_at) if expires_at is not None else None,
+        "crashed": bool(crashed),
+        "source_path": str(source),
+        "source_kind": source_kind,
+        "send_screenshots": send_screenshots,
+        "stripped_files": list(stripped),
+        "total_replacements": total,
+        "files": files,
+        "pc_info": pc_info,
+        "payload": payload,
+        "pre_send_pii_hits": {},
+        "pii_hits": None,
+        "server_response": None,
+    }
+    manifest["pre_send_pii_hits"] = scrub.scan_payload_for_pii(
+        {"payload": manifest["payload"], "pc_info": manifest["pc_info"]})
+    folder = _draft_dir(identifier, data_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(folder / "draft.zip", "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for name, data in archive_entries:
+            archive.writestr(name, data)
+    save_draft(manifest, data_dir)
+    return manifest
+
+
+def ensure_crash_drafts(project=None, root=None, *, data_dir=None, settings=None, now=None):
+    """Build scrubbed crash drafts for failed_runs folders that lack one yet."""
+    for row in fairbench_failed_runs(root or project):
+        identifier = "crash-" + re.sub(r"[^A-Za-z0-9._-]+", "-", str(row.get("name") or "run")).strip("-._")
+        if load_draft(identifier, data_dir) is not None:
+            continue
+        try:
+            build_scrubbed_draft(row["path"], crashed=True, draft_id=identifier,
+                                 settings=settings, data_dir=data_dir, now=now)
+        except (OSError, ValueError, zipfile.BadZipFile):
+            continue
+    return list_drafts(data_dir, now)
+
+
+def read_sent_log(data_dir=None, limit=20):
+    entries = read_json(drafts_root(data_dir) / _SENT_LOG_NAME, []) or []
+    if not isinstance(entries, list):
+        return []
+    return list(reversed(entries))[:limit]
+
+
+def append_sent_log(entry, data_dir=None):
+    path = drafts_root(data_dir) / _SENT_LOG_NAME
+    entries = read_json(path, []) or []
+    if not isinstance(entries, list):
+        entries = []
+    entries.append(entry)
+    write_json(path, entries)
+    return entry
+
+
+def _draft_upload_payload(draft):
+    return {
+        "run_code": str(draft.get("run_code") or ""),
+        "console": str(draft.get("console") or ""),
+        "crashed": bool(draft.get("crashed", False)),
+        "pc_info": dict(draft.get("pc_info") or {}),
+        "payload": dict(draft.get("payload") or {}),
+    }
+
+
+def send_draft(draft, settings=None, *, data_dir=None, now=None, upload_fn=None, opener=None, timeout=10):
+    """Send one scrubbed draft. Opt-in gated; dead-expired drafts never send."""
+    settings = _settings_view(settings)
+    draft = dict(draft or {})
+    refresh_draft_expiry(draft, now, data_dir=data_dir, persist=False)
+    base_result = {"ok": False, "status": 0, "payload": {}, "error": None,
+                   "quarantined": False, "pii_hits": {}, "late": False, "attempts": 0,
+                   "draft": draft, "draft_id": draft.get("draft_id", "")}
+    if draft.get("status") == "dead_expired":
+        if draft.get("draft_id"):
+            save_draft(draft, data_dir)
+        return {**base_result, "blocked": "dead_expired",
+                "error": "Draft expired before sending. It counts only if a Tester Lead or "
+                         "Trusted accepts a logged late-draft override in Discord."}
+    if draft.get("status") == "sent":
+        return {**base_result, "blocked": "already_sent", "error": "Draft was already sent."}
+    if not settings.get("connect_activity"):
+        return {**base_result, "blocked": "connect_activity_off",
+                "error": "actiVIty connection is OFF (connect_activity=False); nothing was sent."}
+    if not settings.get("api_base_url") or not settings.get("paired_token"):
+        return {**base_result, "blocked": "not_linked",
+                "error": "Link Luna to actiVIty in Settings before sending drafts."}
+    request_payload = _draft_upload_payload(draft)
+    hits = scrub.scan_payload_for_pii(
+        {"payload": request_payload.get("payload", {}), "pc_info": request_payload.get("pc_info", {})})
+    draft["pre_send_pii_hits"] = hits
+    if hits:
+        if draft.get("draft_id"):
+            save_draft(draft, data_dir)
+        return {**base_result, "blocked": "pii_pre_send", "pii_hits": hits, "draft": draft,
+                "error": f"Pre-send scrub check found private data {hits}; draft was not uploaded."}
+    uploader = upload_fn or activity_client.upload_draft
+    try:
+        result = uploader(settings["api_base_url"], settings["paired_token"], request_payload,
+                          settings=settings, connect_activity=True,
+                          auto_retry=bool(settings.get("auto_send_runs", False)),
+                          opener=opener, timeout=timeout)
+    except TypeError:
+        result = uploader(settings["api_base_url"], settings["paired_token"], request_payload)
+    except activity_client.ActivityClientError as error:
+        result = {"ok": False, "status": error.status, "payload": error.payload,
+                  "error": str(error), "quarantined": bool(error.payload.get("quarantined")),
+                  "pii_hits": error.payload.get("pii_hits") or error.payload.get("pii_counts") or {},
+                  "late": bool(error.payload.get("late")), "attempts": 1}
+    payload = result.get("payload") if isinstance(result.get("payload"), dict) else {}
+    pii_hits = result.get("pii_hits") or payload.get("pii_hits") or payload.get("pii_counts") or {}
+    quarantined = bool(result.get("quarantined") or payload.get("quarantined"))
+    late = bool(result.get("late") or payload.get("late") or payload.get("awaiting_lead_override"))
+    delivered = bool(result.get("ok")) and not quarantined
+    draft["server_response"] = payload
+    draft["pii_hits"] = pii_hits if quarantined else draft.get("pii_hits")
+    if quarantined:
+        draft["status"] = "quarantined"
+    elif delivered and late:
+        draft["status"] = "override_needed"
+    elif delivered:
+        draft["status"] = "sent"
+    if draft.get("draft_id"):
+        save_draft(draft, data_dir)
+    if draft["status"] == "sent":
+        append_sent_log({"draft_id": draft.get("draft_id", ""), "run_code": draft.get("run_code", ""),
+                         "console": draft.get("console", ""), "crashed": bool(draft.get("crashed", False)),
+                         "status": int(result.get("status") or 200),
+                         "sent_at": datetime.fromtimestamp(_now_epoch(now)).astimezone().isoformat(),
+                         "server_draft_id": payload.get("draft_id")}, data_dir)
+    return {**result, "payload": payload, "quarantined": quarantined,
+            "pii_hits": pii_hits if isinstance(pii_hits, dict) else {},
+            "late": late, "draft": draft, "draft_id": draft.get("draft_id", "")}
+
+
+def batch_send_pending(settings=None, *, data_dir=None, now=None, upload_fn=None, opener=None, timeout=10):
+    """Send every pending, unexpired draft. Returns per-draft results and counts."""
+    results = []
+    sent = failed = skipped = 0
+    for draft in list_drafts(data_dir, now):
+        if draft.get("status") != "pending":
+            skipped += 1
+            continue
+        result = send_draft(draft, settings, data_dir=data_dir, now=now,
+                            upload_fn=upload_fn, opener=opener, timeout=timeout)
+        results.append(result)
+        if result.get("draft", {}).get("status") == "sent":
+            sent += 1
+        else:
+            failed += 1
+    return {"sent": sent, "failed": failed, "skipped": skipped, "results": results}
+
+
+# ---------------------------------------------------------------------------
 # App auto-updater (GitHub releases redirect + SHA-256 verification)
 # ---------------------------------------------------------------------------
 
@@ -4061,7 +4787,10 @@ def _latest_release_via_api(repo, headers, timeout=12):
         return None, ""
 
 
-def check_app_update(current_version=APP_VERSION, repo=APP_REPO, timeout=12, local_sha=None, channel="stable"):
+def check_app_update(current_version=APP_VERSION, repo=APP_REPO, timeout=12, local_sha=None, channel="stable",
+                     github_updates_enabled=True):
+    if not github_updates_enabled:
+        return None
     headers = {"User-Agent": f"LUNA-Benchmark-Studio/{current_version}"}
     prerelease = str(channel or "").strip().lower() in ("prerelease", "pre-release", "beta", "preview", "all")
     asset_url_override = ""
@@ -4074,7 +4803,8 @@ def check_app_update(current_version=APP_VERSION, repo=APP_REPO, timeout=12, loc
                 releases = json.loads(resp.read().decode("utf-8", errors="replace"))
         except urllib.error.HTTPError as error:
             if error.code in (403, 429):
-                return check_app_update(current_version, repo, timeout, local_sha, "stable")
+                return check_app_update(current_version, repo, timeout, local_sha, "stable",
+                                        github_updates_enabled=github_updates_enabled)
             raise
         if not isinstance(releases, list):
             return None
@@ -4166,7 +4896,9 @@ def check_app_update(current_version=APP_VERSION, repo=APP_REPO, timeout=12, loc
     }
 
 
-def download_app_update(update_info, dest_dir=None, progress=None, timeout=60):
+def download_app_update(update_info, dest_dir=None, progress=None, timeout=60, github_updates_enabled=True):
+    if not github_updates_enabled:
+        raise RuntimeError("GitHub update checks are OFF (check_github_updates=False); refusing to download.")
     asset_url = update_info.get("asset_url") or ""
     asset_name = update_info.get("asset_name") or ""
     if not asset_url or not asset_name or Path(asset_name).name != asset_name:

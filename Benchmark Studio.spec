@@ -59,7 +59,8 @@ if windows:
 
 analysis = Analysis(
     ["benchdesk.py"],
-    datas=[("assets/activity-bench-kit.zip", "assets"), ("assets/activity-builds.json", "assets"),
+    datas=[("scrub.py", "."), ("activity_client.py", "."), ("docs/TELEMETRY-SCHEMA.md", "docs"),
+           ("assets/activity-bench-kit.zip", "assets"), ("assets/activity-builds.json", "assets"),
            ("assets/fairbench-kit", "assets/fairbench-kit"),
            ("assets/luna-asset-sheet.png", "assets"),
            ("assets/luna-logo.png", "assets"), ("assets/lunar-orbit.png", "assets"),
@@ -68,6 +69,7 @@ analysis = Analysis(
     hiddenimports=[
         "psutil", "pynput", f"pynput.keyboard.{input_backend}", f"pynput.mouse.{input_backend}",
         "mss", "mss.tools", "PIL.Image", "PIL.ImageTk", "PIL._tkinter_finder",
+        "scrub", "activity_client",
     ],
 )
 python_archive = PYZ(analysis.pure)

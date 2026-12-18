@@ -480,6 +480,40 @@ function Disconnect-Director {
     $script:DirectorPipe = $null
 }
 
+function Invoke-ScrubArtifact {
+    # On-device PII scrub at pack time (open scrub.py, Kelvaroq style): replaces
+    # private substrings ([folder]/[user]/[redacted]) while keeping log lines,
+    # module names, and error codes intact. Dumps (.dmp/.mdmp/.etl/.evtx) are
+    # already excluded by the pack steps. Missing python/scrub.py logs a warning
+    # and returns $false instead of failing the run.
+    param([string]$InputPath, [string]$OutputPath)
+    $scrubPy = $null
+    foreach ($cand in @((Join-Path $KitRoot 'scrub.py'), $env:LUNA_SCRUB_PY)) {
+        if ($cand -and (Test-Path -LiteralPath $cand)) { $scrubPy = $cand; break }
+    }
+    if (-not $scrubPy) {
+        Write-Host "WARNING: scrub.py not found beside the kit; artifact left unscrubbed: $InputPath" -ForegroundColor Yellow
+        return $false
+    }
+    $pythonCmd = Get-Command python -ErrorAction SilentlyContinue
+    if (-not $pythonCmd) {
+        Write-Host "WARNING: python not found in PATH; scrub.py skipped for: $InputPath" -ForegroundColor Yellow
+        return $false
+    }
+    try {
+        $out = & $pythonCmd.Source $scrubPy $InputPath -o $OutputPath 2>&1
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $OutputPath)) {
+            Write-Host "WARNING: scrub.py failed for ${InputPath}: $out" -ForegroundColor Yellow
+            return $false
+        }
+        Write-Host "Scrubbed on-device: $OutputPath"
+        return $true
+    } catch {
+        Write-Host "WARNING: scrub.py invocation failed for ${InputPath}: $($_.Exception.Message)" -ForegroundColor Yellow
+        return $false
+    }
+}
+
 function Send-DirectorCommand([hashtable]$Payload) {
     if ($null -eq $script:DirectorWriter -or $null -eq $script:DirectorReader) { return $null }
     try {
@@ -2065,6 +2099,13 @@ finally {
         Move-Item -LiteralPath $tmpZip -Destination $finalOutZip -Force
         Remove-Item -LiteralPath $stageZipDir -Recurse -Force -ErrorAction SilentlyContinue
 
+        # Scrub on-device before any mirror copies leave the kit (out\, zips\, Studio dir).
+        $scrubbedTmp = Join-Path $outDir "$runId-scrubbed.zip.tmp"
+        Remove-Item -LiteralPath $scrubbedTmp -Force -ErrorAction SilentlyContinue
+        if (Invoke-ScrubArtifact $finalOutZip $scrubbedTmp) {
+            Move-Item -LiteralPath $scrubbedTmp -Destination $finalOutZip -Force
+        }
+
         Copy-AtomicFile $finalOutZip $finalStudioZip
         Copy-AtomicFile $finalOutZip $finalTempZip
         if ($StudioZipDir) {
@@ -2111,6 +2152,26 @@ finally {
             noLunaDelivery = $true
         }
         Write-AtomicJson $cancelObj (Join-Path $failedRunDir 'CANCELLED.json') 5
+
+        # Scrubbed crash draft archive for the build ticket (dumps already excluded
+        # above). Stage outside failed_runs\ so the archive never contains itself;
+        # Invoke-ScrubArtifact logs and skips gracefully when python is unavailable.
+        $crashStageZip = Join-Path $env:TEMP "fairbench_crash_$runId.zip"
+        Remove-Item -LiteralPath $crashStageZip -Force -ErrorAction SilentlyContinue
+        try {
+            [IO.Compression.ZipFile]::CreateFromDirectory($failedRunDir, $crashStageZip, [IO.Compression.CompressionLevel]::Optimal, $false)
+            $crashDraftZip = Join-Path $failedRunDir 'crash_draft.zip'
+            Remove-Item -LiteralPath $crashDraftZip -Force -ErrorAction SilentlyContinue
+            if (Invoke-ScrubArtifact $crashStageZip $crashDraftZip) {
+                Write-Host "Scrubbed crash draft: $crashDraftZip" -ForegroundColor Green
+            } else {
+                Write-Host "WARNING: no scrubbed crash_draft.zip written (see scrub warning above)." -ForegroundColor Yellow
+            }
+        } catch {
+            Write-Host "WARNING: crash draft packaging skipped: $($_.Exception.Message)" -ForegroundColor Yellow
+        } finally {
+            Remove-Item -LiteralPath $crashStageZip -Force -ErrorAction SilentlyContinue
+        }
 
         # Defense in depth: no .zip.tmp / .ready for this cancelled run in out\ (prior clean build zips are untouched)
         try {
