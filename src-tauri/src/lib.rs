@@ -3482,11 +3482,20 @@ fn prepare_run_for(slug: Option<String>, queue_mode: bool) -> Result<PreparedRun
         };
         reset_kit_permissions(&kit_permission_reset_paths(true, &root));
         if let Some(assets) = &assets_root {
-            let src = assets.join("fairbench-kit").join("run_fairbench.ps1");
-            let dst = root.join("run_fairbench.ps1");
-            if src.is_file() && (fs::canonicalize(&src).ok() != fs::canonicalize(&dst).ok() || fs::canonicalize(&src).is_err()) {
-                if let Err(err) = copy_if_changed(&src, &dst) {
-                    return prepare_fail(item_id.as_deref(), format!("Could not sync FairBench runner from bundled assets: {}", err));
+            let kit_assets = assets.join("fairbench-kit");
+            for file_name in ["run_fairbench.ps1", "activity-workbench-cli.exe"] {
+                let src = kit_assets.join(file_name);
+                let dst = root.join(file_name);
+                if src.is_file()
+                    && (fs::canonicalize(&src).ok() != fs::canonicalize(&dst).ok()
+                        || fs::canonicalize(&src).is_err())
+                {
+                    if let Err(err) = copy_if_changed(&src, &dst) {
+                        return prepare_fail(
+                            item_id.as_deref(),
+                            format!("Could not sync FairBench {} from bundled assets: {}", file_name, err),
+                        );
+                    }
                 }
             }
         }
@@ -5208,5 +5217,20 @@ exit 0
             safeguard::activity_queue_names(tmp.path()),
             vec!["spaced".to_string()]
         );
+    }
+
+    #[test]
+    fn bundled_fairbench_runner_has_menu_focus_fail_closed_scrub_and_cli() {
+        let kit = repo_assets().join("fairbench-kit");
+        let runner = fs::read_to_string(kit.join("run_fairbench.ps1")).unwrap();
+        assert!(runner.contains("AttachThreadInput"), "runner must attach foreground input for menu focus");
+        assert!(runner.contains("menuFallbackKeys"), "runner must rotate Enter/Space menu entry taps");
+        assert!(runner.contains("Invoke-WorkbenchScrub"), "runner must scrub before delivery");
+        assert!(runner.contains("FAIRBENCH_SCRUB_FAILED"), "runner must fail closed on scrub errors");
+        assert!(runner.contains("PARITY_WARN"), "runner must retain Luna report-only parity messaging");
+        let cli = kit.join("activity-workbench-cli.exe");
+        let bytes = fs::read(&cli).expect("bundled activity-workbench-cli.exe must exist");
+        assert!(bytes.len() > 1_000_000, "bundled scrub CLI looks truncated");
+        assert_eq!(&bytes[..2], b"MZ", "bundled scrub CLI must be a Windows executable");
     }
 }

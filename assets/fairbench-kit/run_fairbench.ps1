@@ -35,7 +35,8 @@ param(
     [switch]$NoLegacyFamilyDefaults,
     [string]$DirectorDll = '',
     [string]$TimelineDir = '',
-    [switch]$NoDirector
+    [switch]$NoDirector,
+    [switch]$NoScrub
 )
 
 $ErrorActionPreference = 'Continue'
@@ -183,6 +184,10 @@ public static class FairBenchWin {
     [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint code, uint type);
     [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, uint data, UIntPtr extra);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
 }
 '@
 }
@@ -471,6 +476,84 @@ function Release-AllHeldInput {
     return ,@($released.ToArray())
 }
 
+function Get-WorkbenchCli {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if ($env:ACTIVITY_WORKBENCH_CLI) { $candidates.Add($env:ACTIVITY_WORKBENCH_CLI) }
+    try {
+        $repoRoot = Split-Path -Parent (Split-Path -Parent $KitRoot)
+        if ($repoRoot) {
+            $candidates.Add((Join-Path $repoRoot 'target\release\activity-workbench-cli.exe'))
+            $candidates.Add((Join-Path $repoRoot 'target\debug\activity-workbench-cli.exe'))
+        }
+    } catch { }
+    $candidates.Add((Join-Path $KitRoot 'activity-workbench-cli.exe'))
+    $candidates.Add((Join-Path $KitRoot 'activity-workbench-cli'))
+    foreach ($cand in $candidates) {
+        if ($cand -and (Test-Path -LiteralPath $cand)) { return $cand }
+    }
+    foreach ($name in @('activity-workbench-cli.exe', 'activity-workbench-cli')) {
+        $cmd = Get-Command $name -ErrorAction SilentlyContinue
+        if ($cmd) {
+            if ($cmd.Source) { return $cmd.Source }
+            if ($cmd.Path) { return $cmd.Path }
+        }
+    }
+    return $null
+}
+
+function Invoke-WorkbenchScrub([string]$PathToScrub) {
+    # Returns $true only when scrubbing completed (or -NoScrub opted out).
+    # Without -NoScrub a missing CLI or a failing scrub returns $false so
+    # callers FAIL CLOSED: no unscrubbed ZIP is mirrored and no .ready
+    # marker is written.
+    if ($NoScrub) {
+        Write-Host "  Workbench scrub skipped (-NoScrub): $PathToScrub"
+        return $true
+    }
+    if (-not $PathToScrub -or -not (Test-Path -LiteralPath $PathToScrub)) {
+        Write-Warning "FAILED CLOSED: Workbench scrub artifact missing: $PathToScrub"
+        return $false
+    }
+    $cli = Get-WorkbenchCli
+    if (-not $cli) {
+        Write-Warning "FAILED CLOSED: activity-workbench-cli not found (target/release, target/debug, PATH, or kit folder); refusing to deliver UNSCRUBBED artifact: $PathToScrub. Build it with: cargo build --release --workspace"
+        return $false
+    }
+    try {
+        if ((Get-Item -LiteralPath $PathToScrub).PSIsContainer) {
+            $scrubbedPath = "$PathToScrub-scrubbed.zip"
+            Remove-Item -LiteralPath $scrubbedPath -Force -ErrorAction SilentlyContinue
+            $null = & $cli scrub $PathToScrub -o $scrubbedPath
+            $scrubExit = $LASTEXITCODE
+            if ($scrubExit -eq 0 -and (Test-Path -LiteralPath $scrubbedPath)) {
+                Write-Host "  Workbench scrub complete: $scrubbedPath" -ForegroundColor Green
+                return $true
+            }
+            Remove-Item -LiteralPath $scrubbedPath -Force -ErrorAction SilentlyContinue
+            Write-Warning "FAILED CLOSED: Workbench scrub failed (exit $scrubExit) for $PathToScrub; no scrubbed artifact produced (original failed_runs folder kept for local audit only)."
+            return $false
+        } else {
+            $zipDir = [IO.Path]::GetDirectoryName($PathToScrub)
+            $zipStem = [IO.Path]::GetFileNameWithoutExtension($PathToScrub)
+            $scrubbedPath = Join-Path $zipDir "$zipStem-scrubbed.zip"
+            Remove-Item -LiteralPath $scrubbedPath -Force -ErrorAction SilentlyContinue
+            $null = & $cli scrub $PathToScrub -o $scrubbedPath
+            $scrubExit = $LASTEXITCODE
+            if ($scrubExit -eq 0 -and (Test-Path -LiteralPath $scrubbedPath)) {
+                Move-Item -LiteralPath $scrubbedPath -Destination $PathToScrub -Force
+                Write-Host "  Workbench scrub complete: $PathToScrub" -ForegroundColor Green
+                return $true
+            }
+            Remove-Item -LiteralPath $scrubbedPath -Force -ErrorAction SilentlyContinue
+            Write-Warning "FAILED CLOSED: Workbench scrub failed (exit $scrubExit) for $PathToScrub; original archive is NOT deliverable."
+            return $false
+        }
+    } catch {
+        Write-Warning "FAILED CLOSED: Workbench scrub error: $($_.Exception.Message); artifact is NOT deliverable."
+        return $false
+    }
+}
+
 function Disconnect-Director {
     try { $script:DirectorWriter.Dispose() } catch { }
     try { $script:DirectorReader.Dispose() } catch { }
@@ -738,6 +821,25 @@ function Focus-Window($procObj) {
         $h = $procObj.MainWindowHandle
         if ($h -eq [IntPtr]::Zero -or [FairBenchWin]::IsIconic($h)) { return $false }
         for ($attempt = 0; $attempt -lt 3; $attempt++) {
+            if ([FairBenchWin]::GetForegroundWindow() -eq $h) { return $true }
+            # Attach to the foreground thread first: a background runner has no foreground
+            # allowance, so SetForegroundWindow alone is refused and keys never reach the
+            # game. Attaching shares the foreground thread's input queue for the call.
+            $curTid = [FairBenchWin]::GetCurrentThreadId()
+            $fgHwnd = [FairBenchWin]::GetForegroundWindow()
+            $fgPid = [uint32]0
+            $fgTid = [FairBenchWin]::GetWindowThreadProcessId($fgHwnd, [ref]$fgPid)
+            $attached = $false
+            try {
+                if ($fgTid -ne 0 -and $fgTid -ne $curTid) {
+                    $attached = [FairBenchWin]::AttachThreadInput($curTid, $fgTid, $true)
+                }
+                [void][FairBenchWin]::BringWindowToTop($h)
+                [void][FairBenchWin]::SetForegroundWindow($h)
+            } catch { } finally {
+                if ($attached) { [void][FairBenchWin]::AttachThreadInput($curTid, $fgTid, $false) }
+            }
+            Start-Sleep -Milliseconds 150
             if ([FairBenchWin]::GetForegroundWindow() -eq $h) { return $true }
             # Realistic Alt hold (>=60 ms) so Windows allows foreground handoff, then verify target hwnd.
             [FairBenchWin]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
@@ -1507,6 +1609,8 @@ try {
         $lastTelemetryVram = -1
         $winProc = $null
         $nextEnterUtc = ([DateTime]::UtcNow).AddSeconds(12)
+        $menuFallbackKeys = @([byte]0x0D, [byte]0x20)
+        $menuFallbackIndex = 0
         $nextMenuDismissSec = 10.0
         $menuDismissIndex = 0
         $wDown = $false
@@ -1648,7 +1752,15 @@ try {
                         $nextMenuDismissSec = $elapsedSec + 2
                     }
                 } elseif (-not $NoInput -and $nowUtc -ge $nextEnterUtc -and $draws -ge 0 -and $draws -lt 50) {
-                    if (Focus-Window $winProc) { Send-KeyTap 0x0D 120 }
+                    # Built-in menu entry rotates Enter and Space: builds run with the bench
+                    # bindings file confirm on Enter (A=Enter), while builds on their own
+                    # default keybinds confirm on Space (keycaps menu state A=Space).
+                    $entryVk = $menuFallbackKeys[$menuFallbackIndex % $menuFallbackKeys.Count]
+                    if (Focus-Window $winProc) {
+                        Send-KeyTap $entryVk 120
+                        Write-Host ("  Menu entry: sent vk=0x{0:X2}" -f [int]$entryVk) -ForegroundColor DarkGray
+                    }
+                    $menuFallbackIndex++
                     $nextEnterUtc = $nowUtc.AddSeconds(8)
                 }
             } else {
@@ -2148,29 +2260,39 @@ finally {
         [IO.Compression.ZipFile]::CreateFromDirectory($stageZipDir, $tmpZip, [IO.Compression.CompressionLevel]::Optimal, $false)
         Move-Item -LiteralPath $tmpZip -Destination $finalOutZip -Force
         Remove-Item -LiteralPath $stageZipDir -Recurse -Force -ErrorAction SilentlyContinue
+        # Scrub on-device before mirroring. Scrubbing is ON by default and
+        # FAILS CLOSED without -NoScrub: if the CLI is missing or exits
+        # non-zero, remove the unscrubbed ZIP and write NO mirrors and NO
+        # .ready marker.
+        $workbenchScrubOk = Invoke-WorkbenchScrub $finalOutZip
+        if (-not $NoScrub -and -not $workbenchScrubOk) {
+            Write-Host "Delivery FAILED CLOSED: scrub did not complete; removing unscrubbed ZIP from out\ and writing no mirrors or .ready marker." -ForegroundColor Red
+            Remove-Item -LiteralPath $finalOutZip, (Join-Path $outDir "$runId.ready") -Force -ErrorAction SilentlyContinue
+            Write-Output "FAIRBENCH_SCRUB_FAILED=$runId"
+        } else {
+            Copy-AtomicFile $finalOutZip $finalStudioZip
+            Copy-AtomicFile $finalOutZip $finalTempZip
+            if ($StudioZipDir) {
+                Copy-AtomicFile $finalOutZip (Join-Path $StudioZipDir $zipFileName)
+            }
 
-        Copy-AtomicFile $finalOutZip $finalStudioZip
-        Copy-AtomicFile $finalOutZip $finalTempZip
-        if ($StudioZipDir) {
-            Copy-AtomicFile $finalOutZip (Join-Path $StudioZipDir $zipFileName)
+            $zipSha = (Get-FileHash -LiteralPath $finalOutZip -Algorithm SHA256).Hash
+            $zipLen = (Get-Item -LiteralPath $finalOutZip).Length
+            $readyObj = [ordered]@{
+                runId         = $runId
+                zipPath       = $finalOutZip
+                studioZipPath = $finalStudioZip
+                tempZipPath   = $finalTempZip
+                sha256        = $zipSha
+                sizeBytes     = $zipLen
+                overallStatus = $overallStatus
+                readyUtc      = ([DateTime]::UtcNow.ToString('o'))
+            }
+            Write-AtomicJson $readyObj (Join-Path $outDir "$runId.ready") 4
+
+            Write-Host "Archive ready ($zipLen bytes, SHA256 $zipSha)" -ForegroundColor Green
+            Write-Output "FAIRBENCH_ZIP=$finalOutZip"
         }
-
-        $zipSha = (Get-FileHash -LiteralPath $finalOutZip -Algorithm SHA256).Hash
-        $zipLen = (Get-Item -LiteralPath $finalOutZip).Length
-        $readyObj = [ordered]@{
-            runId         = $runId
-            zipPath       = $finalOutZip
-            studioZipPath = $finalStudioZip
-            tempZipPath   = $finalTempZip
-            sha256        = $zipSha
-            sizeBytes     = $zipLen
-            overallStatus = $overallStatus
-            readyUtc      = ([DateTime]::UtcNow.ToString('o'))
-        }
-        Write-AtomicJson $readyObj (Join-Path $outDir "$runId.ready") 4
-
-        Write-Host "Archive ready ($zipLen bytes, SHA256 $zipSha)" -ForegroundColor Green
-        Write-Output "FAIRBENCH_ZIP=$finalOutZip"
     } else {
         $failedRunDir = Join-Path $failedRunsDir $runId
         if (Test-Path -LiteralPath $failedRunDir) { Remove-Item -LiteralPath $failedRunDir -Recurse -Force -ErrorAction SilentlyContinue }
@@ -2195,6 +2317,10 @@ finally {
             noLunaDelivery = $true
         }
         Write-AtomicJson $cancelObj (Join-Path $failedRunDir 'CANCELLED.json') 5
+        # Scrub the crash bundle into a sibling scrubbed ZIP (original audit folder kept local).
+        # A scrub failure here produces no scrubbed sibling and publishes
+        # nothing (this path never mirrors ZIPs or writes .ready markers).
+        $null = Invoke-WorkbenchScrub $failedRunDir
 
         # Defense in depth: no .zip.tmp / .ready for this cancelled run in out\ (prior clean build zips are untouched)
         try {
