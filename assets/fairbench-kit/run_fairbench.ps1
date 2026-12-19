@@ -17,6 +17,7 @@ param(
     [string[]]$Prefixes = @(),
     [string]$PlayScript = '',
     [int]$PassDurationSec = 90,
+    [ValidateRange(1, 3600)][int]$ProbeDurationSec = 120,
     [int]$WorldTimeoutSec = 2400,
     [int]$StallThresholdSec = 15,
     [int[]]$Passes = @(0, 1, 2, 3),
@@ -1042,6 +1043,823 @@ function Get-BlackPassRetryReason {
     return "reached the world but in-world avgFps $AvgFps < 5 while its first shaders are made"
 }
 
+
+function Test-SwitchRestored {
+    param([string]$EnvName, [string[]]$RestoreList = @())
+    # A switch is restored when the restore list holds its full env name
+    # (PREFIX_NAME) or its bare switch name (NAME). Restoring a bare name
+    # therefore removes that switch under every detected prefix.
+    if (-not $EnvName) { return $false }
+    foreach ($entryRaw in @($RestoreList)) {
+        $entry = ("$entryRaw").Trim()
+        if (-not $entry) { continue }
+        if ($entry.Equals($EnvName, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+        if ($EnvName.EndsWith("_" + $entry, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+        if ($entry.EndsWith("_" + $EnvName, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+}
+
+function Get-FairForcedSwitches {
+    param([object[]]$Switches, [string[]]$AlreadyRestored = @())
+    # Bare names of the fair switches a crash search may restore: those with
+    # a non-empty value, minus switches already restored. Empty values
+    # already mean the build's own default, so they are never forced.
+    $forced = New-Object System.Collections.Generic.List[string]
+    foreach ($sw in @($Switches)) {
+        if ($null -eq $sw) { continue }
+        $name = $null; $value = $null
+        if ($sw -is [System.Collections.IDictionary]) { $name = [string]$sw['name']; $value = [string]$sw['value'] }
+        else { $name = [string]$sw.name; $value = [string]$sw.value }
+        if (-not $name -or [string]::IsNullOrWhiteSpace($value)) { continue }
+        if (Test-SwitchRestored $name $AlreadyRestored) { continue }
+        if (-not $forced.Contains($name)) { $forced.Add($name) }
+    }
+    return $forced.ToArray()
+}
+
+function Find-CrashCulprit {
+    param(
+        [string[]]$Candidates = @(),
+        [string[]]$AlreadyRestored = @(),
+        [scriptblock]$Probe
+    )
+    # Pure bisect decision logic for the crash-switch search, separated from
+    # running probes so it can be unit-tested with stub probe outcomes. The
+    # probe scriptblock is called with the full restore list to try
+    # (already-restored plus the candidate subset) and returns an object
+    # with Passed and OutOfMemory flags (a plain bool also works: Passed).
+    # Rules (kit 4): the first probe restores the whole remaining candidate
+    # list; if it fails there is no culprit from switches. If it passes,
+    # bisect halves: restore half; a pass means the culprit is in that half,
+    # a fail means it is in the other half; repeat until one switch remains.
+    # An out-of-memory probe aborts the search at once. Probes are bounded
+    # by ceil(log2(count)) + 1.
+    $list = New-Object System.Collections.Generic.List[string]
+    foreach ($c in @($Candidates)) { if ($c -and -not $list.Contains([string]$c)) { $list.Add([string]$c) } }
+    $probeRecords = New-Object System.Collections.Generic.List[object]
+    if ($list.Count -eq 0 -or $null -eq $Probe) {
+        return [pscustomobject]@{ Culprit = $null; OutOfMemory = $false; ProbeCount = 0; Probes = @() }
+    }
+    $maxProbes = if ($list.Count -le 1) { 1 } else { [int][math]::Ceiling([math]::Log([double]$list.Count, 2)) + 1 }
+    $runProbe = {
+        param([string[]]$RestoreList)
+        $raw = & $Probe $RestoreList
+        $passed = $false; $oom = $false
+        if ($raw -is [bool]) {
+            $passed = [bool]$raw
+        } elseif ($null -ne $raw) {
+            if ($raw -is [System.Collections.IDictionary]) {
+                if ($raw.Contains('Passed')) { $passed = [bool]$raw['Passed'] }
+                elseif ($raw.Contains('passed')) { $passed = [bool]$raw['passed'] }
+                foreach ($k in @('OutOfMemory', 'oom', 'OOM', 'IsOom')) { if ($raw.Contains($k)) { $oom = [bool]$raw[$k]; break } }
+                if ($raw.Contains('Status') -and [string]$raw['Status'] -eq 'OUT_OF_MEMORY') { $oom = $true }
+            } else {
+                $pp = $raw.PSObject.Properties['Passed']
+                if (-not $pp) { $pp = $raw.PSObject.Properties['passed'] }
+                if ($pp) { $passed = [bool]$pp.Value }
+                foreach ($k in @('OutOfMemory', 'oom', 'OOM', 'IsOom')) { $op = $raw.PSObject.Properties[$k]; if ($op) { $oom = [bool]$op.Value; break } }
+                $sp = $raw.PSObject.Properties['Status']
+                if ($sp -and [string]$sp.Value -eq 'OUT_OF_MEMORY') { $oom = $true }
+            }
+        }
+        return [pscustomobject]@{ Passed = $passed; OutOfMemory = $oom }
+    }
+    $firstRestore = @(@($AlreadyRestored) + @($list.ToArray()))
+    $r = & $runProbe ([string[]]$firstRestore)
+    [void]$probeRecords.Add([ordered]@{ restore = @($firstRestore); passed = [bool]$r.Passed; outOfMemory = [bool]$r.OutOfMemory })
+    if ($r.OutOfMemory) {
+        return [pscustomobject]@{ Culprit = $null; OutOfMemory = $true; ProbeCount = $probeRecords.Count; Probes = @($probeRecords.ToArray()) }
+    }
+    if (-not $r.Passed) {
+        return [pscustomobject]@{ Culprit = $null; OutOfMemory = $false; ProbeCount = $probeRecords.Count; Probes = @($probeRecords.ToArray()) }
+    }
+    while ($list.Count -gt 1) {
+        if ($probeRecords.Count -ge $maxProbes) { break }
+        $halfCount = [int][math]::Floor($list.Count / 2)
+        if ($halfCount -lt 1) { $halfCount = 1 }
+        $half = @($list.GetRange(0, $halfCount).ToArray())
+        $restoreHalf = @(@($AlreadyRestored) + $half)
+        $r = & $runProbe ([string[]]$restoreHalf)
+        [void]$probeRecords.Add([ordered]@{ restore = @($restoreHalf); passed = [bool]$r.Passed; outOfMemory = [bool]$r.OutOfMemory })
+        if ($r.OutOfMemory) {
+            return [pscustomobject]@{ Culprit = $null; OutOfMemory = $true; ProbeCount = $probeRecords.Count; Probes = @($probeRecords.ToArray()) }
+        }
+        $next = New-Object System.Collections.Generic.List[string]
+        if ($r.Passed) {
+            foreach ($h in $half) { $next.Add([string]$h) }
+        } else {
+            foreach ($item in @($list.ToArray())) { if ($item -notin $half) { $next.Add([string]$item) } }
+        }
+        $list = $next
+    }
+    $culprit = if ($list.Count -ge 1) { $list[0] } else { $null }
+    return [pscustomobject]@{ Culprit = $culprit; OutOfMemory = $false; ProbeCount = $probeRecords.Count; Probes = @($probeRecords.ToArray()) }
+}
+
+function Invoke-PassAttempt {
+    # Runs one attempt of one pass: fresh save copy into $StageDataDir, env
+    # build (fair switches under every detected prefix, with every switch in
+    # $RestoreSwitches removed so the build keeps its own default), launch,
+    # director/telemetry/PresentMon, the fail-fast monitor loop, cleanup,
+    # metrics and the parity verdict. This is the single launch path shared
+    # by normal passes and crash-search probes (probes pass their own stage
+    # dir, log/metrics paths, $DurationSec and restore list, and record into
+    # a throwaway result dict and applied-env dict so a probe never clobbers
+    # the real pass result). $AttemptResult is mutated in place; the return
+    # value mirrors its outcome for the caller's decision logic. Setup and
+    # launch failures return with SetupFailed set instead of throwing.
+    param(
+        [System.Collections.IDictionary]$AttemptResult,
+        [int]$passIdx,
+        [string]$passName,
+        [object]$sm,
+        [int]$DurationSec,
+        [string[]]$RestoreSwitches = @(),
+        [bool]$UseSettingsIni = $true,
+        [bool]$IsProbe = $false,
+        [bool]$ColdWipeEligible = $false,
+        [int]$AttemptNumber = 1,
+        [int]$CompileRetryCount = 0,
+        [string]$CompileRetryReason = '',
+        [string]$StageDataDir,
+        [string]$passStatusPath,
+        [string]$passLogPath,
+        [string]$pmCsvPath,
+        [string]$pmErrPath,
+        [string]$hwCsvPath,
+        [string]$metricsPath,
+        [string]$activeStopFile,
+        [System.Collections.IDictionary]$AppliedEnvVarsTarget = $null
+    )
+    $attemptFailureKind = ''
+    $attemptStopReason = ''
+    $attemptSetupFailed = $false
+    $passCompletedMeasurement = $false
+    $completedElapsedSec = 0.0
+    $worldReachedAt = $null
+    $pmStartUtc = $null
+    $measureStartMs = -1.0
+    $appliedEnvTarget = if ($null -ne $AppliedEnvVarsTarget) { $AppliedEnvVarsTarget } else { $appliedEnvVars }
+    $makeOutcome = {
+        param([bool]$Aborted = $false, [bool]$SetupFailed = $false)
+        $st = $null; try { $st = $AttemptResult['status'] } catch { }
+        $rsn = $attemptStopReason; if (-not $rsn) { try { $rsn = $AttemptResult['reason'] } catch { } }
+        $ec = $null; try { $ec = $AttemptResult['exitCode'] } catch { }
+        $ecHex = $null; try { $ecHex = $AttemptResult['exitCodeHex'] } catch { }
+        $el = $null; try { $el = $AttemptResult['elapsedSec'] } catch { }
+        $oomText = $null; try { $oomText = $AttemptResult['oom'] } catch { }
+        $lf = $null; try { $lf = $AttemptResult['logCutFindings'] } catch { }
+        $rw = $false; try { $rw = [bool]$AttemptResult['reachedWorld'] } catch { }
+        return [pscustomobject]@{
+            Status               = $st
+            Aborted              = [bool]$Aborted
+            SetupFailed          = [bool]$SetupFailed
+            CompletedMeasurement = [bool]$passCompletedMeasurement
+            ReachedWorld         = [bool]($worldReachedAt -or $rw)
+            ExitCode             = $ec
+            ExitCodeHex          = $ecHex
+            ElapsedSec           = $el
+            Reason               = $(if ($rsn) { [string]$rsn } else { '' })
+            StopReason           = $(if ($rsn) { [string]$rsn } else { '' })
+            FailureKind          = $attemptFailureKind
+            OutOfMemory          = [bool]($st -eq 'OUT_OF_MEMORY')
+            OomText              = $oomText
+            LogCutFindings       = @($lf)
+            CacheCleanReport     = $script:CacheCleanReport
+        }
+    }
+    $passStartUtc = [DateTime]::UtcNow
+    $passAborted = $false
+    $AttemptResult.status = 'PENDING'
+    $AttemptResult.exitCode = $null
+    $AttemptResult.exitCodeHex = $null
+    $AttemptResult.reachedWorld = $false
+    $AttemptResult.consoleValuesHeld = $null
+    $AttemptResult.elapsedSec = 0.0
+    $AttemptResult.reason = ''
+    $AttemptResult.compileRetries = $CompileRetryCount
+    $AttemptResult.compileRetryReason = $CompileRetryReason
+    $AttemptResult.attempts = $AttemptNumber
+    $AttemptResult.logCutFindings = @()
+    foreach ($staleKey in @('parityWarned', 'parityMismatch', 'parityUnverified', 'directorMode', 'directorReason', 'oom')) {
+        try { $AttemptResult.Remove($staleKey) } catch { }
+    }
+    Remove-Item -LiteralPath (Join-Path $runDir 'memguard_oom.txt') -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $runDir 'memguard.pid') -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $pmCsvPath, $pmErrPath -Force -ErrorAction SilentlyContinue
+    Start-MemGuard
+
+    # 1. Setup / Cache Hygiene / Save Injection / Preset Lock
+    $stageDataDir = $StageDataDir
+    try {
+        if ($ColdWipeEligible) {
+            if ($SkipColdCacheWipe) {
+                Write-Host "  [Pass 0] Skipping cold cache wipe (-SkipColdCacheWipe dry-run validation only)." -ForegroundColor Yellow
+                if ($null -eq $script:CacheCleanReport) {
+                    $script:CacheCleanReport = New-Object System.Collections.Specialized.OrderedDictionary
+                    $script:CacheCleanReport['clearedPaths'] = @()
+                    $script:CacheCleanReport['skippedLockedCount'] = 0
+                    $script:CacheCleanReport['skipped'] = $true
+                }
+            } else {
+                Write-Host "  [Pass 0] Clearing this build's working cache dir for cold G1 check (no system or other-game caches)..."
+                $script:CacheCleanReport = Clear-ColdCaches $exeStem $workCacheDir
+            }
+        } else {
+            Write-Host "  [Pass $passIdx] Preserving warmed shader cache."
+        }
+        New-Item -ItemType Directory -Force -Path $workCacheDir | Out-Null
+
+        # Verify save snapshot integrity before restoring
+        $curHash = Hash-DirectoryTree $sm.dir
+        if ($curHash.treeSha256 -ne $saveHashes[$passName].treeSha256) {
+            throw "Save snapshot integrity mismatch for $passName ($($curHash.treeSha256) != $($saveHashes[$passName].treeSha256))"
+        }
+
+        if (Test-Path -LiteralPath $stageDataDir) {
+            Get-ChildItem -LiteralPath $stageDataDir -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $_.IsReadOnly = $false }
+            Remove-Item -LiteralPath $stageDataDir -Recurse -Force
+        }
+        $stage7952 = Join-Path $stageDataDir '7952987A'
+        New-Item -ItemType Directory -Force -Path $stage7952 | Out-Null
+        Copy-Item -Path "$($sm.dir)\7952987A\*" -Destination $stage7952 -Recurse -Force
+
+        # Make save slot blobs read-only in staging too, while writing locked settings.ini when enabled
+        Get-ChildItem -LiteralPath (Join-Path $stage7952 'saves') -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $_.IsReadOnly = $true }
+        if ($UseSettingsIni) {
+            $iniPath = Join-Path $stage7952 'settings.ini'
+            if (Test-Path -LiteralPath $iniPath) { (Get-Item -LiteralPath $iniPath).IsReadOnly = $false }
+            $iniLines = foreach ($prop in $cfg.settingsIni.PSObject.Properties) { "$($prop.Name)=$($prop.Value)" }
+            $iniLines | Set-Content -LiteralPath $iniPath -Encoding ascii
+            (Get-Item -LiteralPath $iniPath).IsReadOnly = $true
+        } else {
+            if ($script:RanOnOwnSettings) {
+                Write-Host "  running on the build's own settings (no console settings.ini injected)" -ForegroundColor DarkGray
+            } else {
+                Write-Host "  settings.ini override disabled for this run" -ForegroundColor DarkGray
+            }
+        }
+        Enable-PassSettingsStorageWrite $stageDataDir
+    } catch {
+        $errMsg = "Setup/save-restore failed: $($_.Exception.Message)"
+        Write-Host "  SETUP_FAILED: $errMsg" -ForegroundColor Red
+        $AttemptResult.status = 'SETUP_FAILED'
+        $AttemptResult.reason = $errMsg
+        Write-AtomicJson $AttemptResult $passStatusPath 4
+        $attemptFailureKind = 'SETUP_FAILED'
+        $attemptStopReason = $errMsg
+        $attemptSetupFailed = $true
+        return (& $makeOutcome $true $true)
+    }
+
+    # 2. Build sanitized ProcessStartInfo environment
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $ExePath
+    $psi.WorkingDirectory = $exeDir
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+
+    $argTokens = @('run', "`"$GameExe`"", '--execute', '--console', $Profile)
+    if ($effectiveLaunchArgs.Count -gt 0) { $argTokens += @($effectiveLaunchArgs) }
+    if ($effectiveTitleArgs.Count -gt 0) { $argTokens += @('--') + @($effectiveTitleArgs) }
+    $psi.Arguments = ($argTokens -join ' ')
+
+    # Wipe all fork-specific env prefixes unless in published play.ps1 allowlist
+    $keysToRemove = @()
+    foreach ($k in $psi.EnvironmentVariables.Keys) {
+        foreach ($pfx in $cfg.wipeEnvPrefixes) {
+            if ($k -like "${pfx}_*" -and -not ($playAllowlist -and $playAllowlist.Contains($k))) {
+                $keysToRemove += $k
+                break
+            }
+        }
+    }
+    foreach ($k in $keysToRemove) {
+        $psi.EnvironmentVariables.Remove($k)
+        if ($k -notin $wipedEnvVars) { $wipedEnvVars.Add($k) }
+    }
+
+    # Apply console parity switches under detected prefix
+    $setEnv = {
+        param([string]$k, [string]$v)
+        if ([string]::IsNullOrEmpty($v)) {
+            $psi.EnvironmentVariables.Remove($k)
+        } else {
+            $psi.EnvironmentVariables[$k] = $v
+            $appliedEnvTarget[$k] = $v
+        }
+    }
+    $bindFile = Join-Path (Split-Path -Parent $KitRoot) 'activity-bench-test-kit-3\builds\bindings.ini'
+    foreach ($pfx in $detectedPrefixes) {
+        foreach ($sw in $cfg.switches) {
+            $switchEnvName = "${pfx}_$($sw.name)"
+            if (Test-SwitchRestored $switchEnvName $RestoreSwitches) {
+                & $setEnv $switchEnvName ''
+            } else {
+                & $setEnv $switchEnvName ([string]$sw.value)
+            }
+        }
+        & $setEnv "${pfx}_RESOLUTION" ([string]$cfg.resolution)
+        & $setEnv "${pfx}_DEVICE_TYPE" ([string]$cfg.deviceType)
+        & $setEnv "${pfx}_DATA_DIR" $stageDataDir
+        & $setEnv "${pfx}_CACHE_DIR" $workCacheDir
+        & $setEnv "${pfx}_CONTROLS" 'mnk'
+        & $setEnv "${pfx}_NO_MODS" '1'
+        & $setEnv "${pfx}_MFG_UNLOCKER" '0'
+        & $setEnv "${pfx}_NO_MFG_UNLOCKER" '1'
+        & $setEnv "${pfx}_NVPROFILE" '0'
+        & $setEnv "${pfx}_NZPROFILE" '0'
+        & $setEnv "${pfx}_SUBRENDER_WORKERS" '8'
+        if (Test-Path -LiteralPath $bindFile) { & $setEnv "${pfx}_MNK_BINDINGS" $bindFile }
+
+        if ($RuntimeDir -and (Test-Path -LiteralPath $RuntimeDir)) {
+            if (Test-Path -LiteralPath (Join-Path $RuntimeDir 'dlss')) { & $setEnv "${pfx}_DLSS_PATH" (Join-Path $RuntimeDir 'dlss') }
+            if (Test-Path -LiteralPath (Join-Path $RuntimeDir 'fsr')) { & $setEnv "${pfx}_FSR_PATH" (Join-Path $RuntimeDir 'fsr') }
+            if (Test-Path -LiteralPath (Join-Path $RuntimeDir 'streamline')) { & $setEnv "${pfx}_STREAMLINE_DIR" (Join-Path $RuntimeDir 'streamline') }
+            if (Test-Path -LiteralPath (Join-Path $RuntimeDir 'SDL3.dll')) { & $setEnv "${pfx}_SDL_PATH" $RuntimeDir }
+        }
+    }
+
+    # 3. Launch target process with unbuffered log pump
+    try {
+        $script:ActiveLogPump = New-Object FairBenchLogPump($psi, $passLogPath, $fullLogPath, $StallThresholdSec)
+    } catch {
+        $errMsg = "Process launch failed: $($_.Exception.Message)"
+        $AttemptResult.status = 'SETUP_FAILED'
+        $AttemptResult.reason = $errMsg
+        Write-AtomicJson $AttemptResult $passStatusPath 4
+        $attemptFailureKind = 'SETUP_FAILED'
+        $attemptStopReason = $errMsg
+        $attemptSetupFailed = $true
+        return (& $makeOutcome $true $true)
+    }
+
+    $rootPid = $script:ActiveLogPump.ProcessId
+    Write-Host "  Launched PID=$rootPid ($exeStem)"
+    # Publish the benched root pid for the memory watchdog. This file is
+    # the only way the watchdog finds its victim tree: it never kills by
+    # process name alone, and the file is removed when the pass ends.
+    try { Set-Content -LiteralPath (Join-Path $runDir 'memguard.pid') -Value $rootPid -Encoding ascii } catch { }
+
+    # Connect/inject FairBench Director companion (per pass process); writes mode even if fallback.
+    Disconnect-Director
+    $script:DirectorPassTimeline = ''
+    $script:DirectorReplayStarted = $false
+    if (-not $NoDirector -and -not $script:DirectorUnsupported) {
+        if (Connect-Director $rootPid) {
+            $candTimeline = Join-Path $timelineRoot ("${passName}_spline.json")
+            if (Test-Path -LiteralPath $candTimeline) {
+                $script:DirectorPassTimeline = $candTimeline
+                $script:DirectorTimelinePath = $candTimeline
+                $script:DirectorTimelineSha = (Get-FileHash -LiteralPath $candTimeline -Algorithm SHA256).Hash
+                $script:DirectorTimelineByPass[$passName] = [ordered]@{ path = $candTimeline; sha256 = $script:DirectorTimelineSha }
+            } else {
+                $script:DirectorMode = 'input_fallback'
+                $script:DirectorReason = "timeline missing: $candTimeline"
+                Disconnect-Director
+            }
+        }
+    }
+    $AttemptResult.directorMode = $script:DirectorMode
+    $AttemptResult.directorReason = $script:DirectorReason
+    Write-Host "  Director mode: $($script:DirectorMode) ($($script:DirectorReason))" -ForegroundColor Cyan
+
+    # Start 1 Hz hardware telemetry collector
+    $telScript = Join-Path $KitRoot 'collect_telemetry.ps1'
+    $script:ActiveTelProc = Start-Process powershell -ArgumentList @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$telScript`"",
+        '-Mode', 'Sample', '-TargetPid', $rootPid, '-ProcessName', $exeStem,
+        '-OutCsv', "`"$hwCsvPath`"", '-StopFile', "`"$activeStopFile`""
+    ) -WindowStyle Hidden -PassThru
+
+    # Start PresentMon ETW capture on process. Close any FairBench ETW
+    # session an interrupted earlier run left behind first (ours only:
+    # FairBench_Pass<N>, plus --stop_existing_session below), and drop
+    # this pass's own stale output files in the run directory.
+    if ($pmAvailable -and ($hasEtwRights -or -not $AllowNoEtw)) {
+        foreach ($stoppedSession in @(Clear-OrphanEtw)) { $script:StaleEtwStopped.Add($stoppedSession) }
+        $pmMaxTime = $WorldTimeoutSec + $DurationSec + 30
+        try {
+            $pmStartUtc = [DateTime]::UtcNow
+            $script:ActivePmProc = Start-Process -FilePath $pmPath -ArgumentList @(
+                '--process_id', $rootPid,
+                '--timed', $pmMaxTime,
+                '--terminate_after_timed',
+                '--terminate_on_proc_exit',
+                '--no_console_stats',
+                '--output_file', "`"$pmCsvPath`"",
+                '--session_name', "FairBench_Pass${passIdx}",
+                '--stop_existing_session'
+            ) -WindowStyle Hidden -PassThru -RedirectStandardError $pmErrPath
+        } catch {
+            if (-not $AllowNoEtw) {
+                $errMsg = "PresentMon attachment failed: $($_.Exception.Message)"
+                $AttemptResult.status = 'SETUP_FAILED'
+                $AttemptResult.reason = $errMsg
+                Write-AtomicJson $AttemptResult $passStatusPath 4
+                $attemptFailureKind = 'SETUP_FAILED'
+                $attemptStopReason = $errMsg
+                $attemptSetupFailed = $true
+                return (& $makeOutcome $true $true)
+            }
+        }
+    }
+
+    # 4. Monitor pass: fail-fast on crash or >15s hang/present stall
+    $worldReachedAt = $null
+    $lastPresentBytes = 0L
+    $lastActivityUtc = [DateTime]::UtcNow
+    $lastTitleFps = -1.0
+    $lastTelemetryFps = -1
+    $lastTelemetryVram = -1
+    $winProc = $null
+    $nextEnterUtc = ([DateTime]::UtcNow).AddSeconds(12)
+    $nextFocusLogUtc = [DateTime]::MinValue
+    $menuFallbackKeys = @([byte]0x0D, [byte]0x20)
+    $menuFallbackIndex = 0
+    $nextMenuDismissSec = 10.0
+    $menuDismissIndex = 0
+    $wDown = $false
+    $nextMoveNudge = 0.0
+    $passAborted = $false
+    $passCompletedMeasurement = $false
+    $completedElapsedSec = 0.0
+    $nextParityCheckUtc = [DateTime]::UtcNow.AddSeconds(2)
+    $cityPanState = 0
+    $nextFocusRetryUtc = [DateTime]::UtcNow
+    $nextMemGuardCheckUtc = [DateTime]::UtcNow.AddSeconds(5)
+
+    while ($true) {
+        Start-Sleep -Milliseconds 500
+        $nowUtc = [DateTime]::UtcNow
+        $elapsedSec = ($nowUtc - $passStartUtc).TotalSeconds
+
+        # A0. Memory watchdog stopped the benched build? Checked first,
+        # before the crash path: the watchdog writes its marker before
+        # killing, so an OOM exit is never misread as a plain crash.
+        # This is the pass result; no retry and no switch search follows.
+        $oomMarkerNow = Read-OomMarker
+        if ($oomMarkerNow) {
+            $script:OomMarkerText = $oomMarkerNow
+            $oomSingleLine = ($oomMarkerNow -replace '\r?\n', ' | ')
+            $oomWhy = "Memory watchdog stopped the benched build in $passName (out of memory): $oomSingleLine"
+            Write-Host "  OUT_OF_MEMORY: $oomWhy" -ForegroundColor Red
+            $AttemptResult.status = 'OUT_OF_MEMORY'
+            $AttemptResult.elapsedSec = [math]::Round($elapsedSec, 2)
+            $AttemptResult.reason = $oomWhy
+            $AttemptResult.reachedWorld = [bool]$worldReachedAt
+            $AttemptResult.oom = $oomSingleLine
+            Write-AtomicJson $AttemptResult $passStatusPath 4
+            $attemptFailureKind = 'out_of_memory'
+            $attemptStopReason = $oomWhy
+            $passAborted = $true
+            break
+        }
+
+        # A. Process crashed / exited early?
+        if ($script:ActiveLogPump.HasExited) {
+            $ec = $script:ActiveLogPump.ExitCode
+            $ecHex = ('0x{0:X8}' -f ($ec -band 0xFFFFFFFF))
+            if ($ec -eq 0 -and $worldReachedAt -and (($nowUtc - $worldReachedAt).TotalSeconds -ge $DurationSec)) {
+                # Clean title exit at/after the measurement boundary: the
+                # measurement window is complete, so this is not a crash.
+                # (Observed pass3: title logs window-closed/suspends and
+                # exits 0 right as the in-world duration elapses.)
+                $inWorldDoneSec = ($nowUtc - $worldReachedAt).TotalSeconds
+                Write-Host ("  Pass $passIdx ($passName) measurement completed ({0:N1}s in world; title exited cleanly at boundary)" -f $inWorldDoneSec) -ForegroundColor Green
+                $passCompletedMeasurement = $true
+                $completedElapsedSec = $elapsedSec
+                $AttemptResult.exitCode = $ec
+                $AttemptResult.exitCodeHex = $ecHex
+                break
+            }
+            $msg = "Process exited unexpectedly during $passName with code $ec ($ecHex) after $([math]::Round($elapsedSec,1))s"
+            Write-Host "  CRASHED: $msg" -ForegroundColor Red
+            $AttemptResult.status = 'CRASHED'
+            $AttemptResult.exitCode = $ec
+            $AttemptResult.exitCodeHex = $ecHex
+            $AttemptResult.elapsedSec = [math]::Round($elapsedSec, 2)
+            $AttemptResult.reason = $msg
+            $AttemptResult.reachedWorld = [bool]$worldReachedAt
+            Write-AtomicJson $AttemptResult $passStatusPath 4
+            $attemptFailureKind = 'CRASHED'
+            $attemptStopReason = $msg
+            $passAborted = $true
+            break
+        }
+
+        # B. Activity heartbeat checks (log output, PresentMon CSV growth, window title fps)
+        $logActUtc = [DateTime]::FromFileTimeUtc(0)
+        try { $logActUtc = New-Object DateTime($script:ActiveLogPump.LastOutputUtcTicks, [DateTimeKind]::Utc) } catch { }
+        if ($logActUtc -gt $lastActivityUtc) { $lastActivityUtc = $logActUtc }
+
+        if (Test-Path -LiteralPath $pmCsvPath) {
+            try {
+                $len = (Get-Item -LiteralPath $pmCsvPath).Length
+                if ($len -gt $lastPresentBytes) {
+                    $lastPresentBytes = $len
+                    $lastActivityUtc = $nowUtc
+                }
+            } catch { }
+        }
+
+        $winProc = Resolve-GameWindowProc $rootPid
+        $fps, $draws, $title = Get-WindowTitleMetrics $winProc
+        $logFps = $script:ActiveLogPump.LatestFps
+        $logDraws = $script:ActiveLogPump.LatestDraws
+        $logVram = $script:ActiveLogPump.LatestVramMb
+        if ($logFps -gt 0) { $fps = $logFps }
+        if ($logDraws -gt $draws) { $draws = $logDraws }
+        if ($fps -gt 0 -and $fps -ne $lastTitleFps) {
+            $lastTitleFps = $fps
+            $lastActivityUtc = $nowUtc
+        }
+        if ($logFps -gt 0 -and ($logFps -ne $lastTelemetryFps -or $logVram -ne $lastTelemetryVram)) {
+            $lastTelemetryFps = $logFps
+            $lastTelemetryVram = $logVram
+            if ($logVram -gt 0) { Write-Host ("  Telemetry fps={0} vram={1} MB" -f $logFps, $logVram) }
+            else { Write-Host ("  Telemetry fps={0}" -f $logFps) }
+        }
+
+        # Check fatal DXGI device removal or >15s hang/stall
+        $silentSec = ($nowUtc - $lastActivityUtc).TotalSeconds
+        if ($script:ActiveLogPump.FenceStallHit -or $silentSec -gt $StallThresholdSec) {
+            $why = if ($script:ActiveLogPump.FenceStallHit) {
+                "Fatal GPU/fence stall detected: $($script:ActiveLogPump.FenceStallLine)"
+            } else {
+                "Hang / Present stall watchdog triggered: no frames/presents or log heartbeats for $([math]::Round($silentSec,1))s (> ${StallThresholdSec}s)"
+            }
+            Write-Host "  HUNG_TIMEOUT: $why" -ForegroundColor Red
+            $AttemptResult.status = 'HUNG_TIMEOUT'
+            $AttemptResult.elapsedSec = [math]::Round($elapsedSec, 2)
+            $AttemptResult.reason = $why
+            $AttemptResult.reachedWorld = [bool]$worldReachedAt
+            Write-AtomicJson $AttemptResult $passStatusPath 4
+            $attemptFailureKind = 'HUNG_TIMEOUT'
+            $attemptStopReason = $why
+            $passAborted = $true
+            break
+        }
+
+        # C. World entry & measurement window
+        if (-not $worldReachedAt) {
+            if ($draws -ge 200) {
+                $worldReachedAt = $nowUtc
+                # Ranking FPS excludes pre-world (menu/loading) frames: the
+                # PresentMon window starts at world entry (TimeInMs base is
+                # the capture start recorded just before PresentMon began).
+                $measureStartMs = if ($pmStartUtc) { [math]::Max(0.0, ($worldReachedAt - $pmStartUtc).TotalMilliseconds) } else { 0.0 }
+                $AttemptResult.reachedWorld = $true
+                Write-Host ("  In world after {0:N1}s (draws={1}, fps={2})" -f $elapsedSec, $draws, $fps) -ForegroundColor Green
+                if ($script:DirectorMode -eq 'director' -and $script:DirectorPassTimeline) {
+                    $replayResp = Send-DirectorCommand @{ cmd = 'replay'; timeline = $script:DirectorPassTimeline; duration = [double]$DurationSec }
+                    if ($replayResp -and $replayResp.ok) {
+                        $script:DirectorReplayStarted = $true
+                        $AttemptResult.directorMode = 'director'
+                        Write-Host "  Director replay started (Catmull-Rom, seeded 1337): $($script:DirectorPassTimeline)" -ForegroundColor Green
+                    } else {
+                        $script:DirectorMode = 'input_fallback'
+                        $script:DirectorReason = if ($replayResp -and $replayResp.reason) { [string]$replayResp.reason } else { 'director replay rejected' }
+                        $AttemptResult.directorMode = 'input_fallback'
+                        $AttemptResult.directorReason = $script:DirectorReason
+                        Disconnect-Director
+                        Write-Host "  Director replay unavailable ($($script:DirectorReason)); falling back to input path" -ForegroundColor Yellow
+                    }
+                }
+            } elseif ($elapsedSec -ge $WorldTimeoutSec) {
+                $why = "World load timeout exceeded (${WorldTimeoutSec}s)"
+                Write-Host "  HUNG_TIMEOUT: $why" -ForegroundColor Red
+                $AttemptResult.status = 'HUNG_TIMEOUT'
+                $AttemptResult.elapsedSec = [math]::Round($elapsedSec, 2)
+                $AttemptResult.reason = $why
+                Write-AtomicJson $AttemptResult $passStatusPath 4
+                $attemptFailureKind = 'HUNG_TIMEOUT'
+                $attemptStopReason = $why
+                $passAborted = $true
+                break
+            } elseif (-not $NoInput -and $effectiveMenuDismiss.Count -gt 0 -and $menuDismissIndex -lt $effectiveMenuDismiss.Count -and $elapsedSec -ge $nextMenuDismissSec -and $draws -ge 0 -and $draws -lt 50) {
+                $dismissKey = [string]$effectiveMenuDismiss[$menuDismissIndex]
+                $dismissVk = ConvertTo-VirtualKey $dismissKey
+                if ($dismissVk -lt 0) {
+                    Write-Host "  Menu dismiss: ignoring unknown key '$dismissKey'" -ForegroundColor Yellow
+                    $menuDismissIndex++
+                    $nextMenuDismissSec = $elapsedSec + 1
+                } elseif (Focus-Window $winProc) {
+                    Send-KeyTap ([byte]$dismissVk) 120
+                    Write-Host ("  Menu dismiss: sent {0} (vk=0x{1:X2}) [{2}/{3}]" -f $dismissKey, [int]$dismissVk, ($menuDismissIndex + 1), $effectiveMenuDismiss.Count) -ForegroundColor DarkGray
+                    $menuDismissIndex++
+                    $nextMenuDismissSec = $elapsedSec + 3
+                } else {
+                    $nextMenuDismissSec = $elapsedSec + 2
+                }
+            } elseif (-not $NoInput -and $nowUtc -ge $nextEnterUtc -and $draws -ge 0 -and $draws -lt 50) {
+                # Built-in menu entry rotates Enter and Space: builds run with the bench
+                # bindings file confirm on Enter (A=Enter), while builds on their own
+                # default keybinds confirm on Space (keycaps menu state A=Space).
+                $entryVk = $menuFallbackKeys[$menuFallbackIndex % $menuFallbackKeys.Count]
+                if (Focus-Window $winProc) {
+                    Send-KeyTap $entryVk 120
+                    Write-Host ("  Menu entry: sent vk=0x{0:X2}" -f [int]$entryVk) -ForegroundColor DarkGray
+                } elseif ($nowUtc -ge $nextFocusLogUtc) {
+                    $nextFocusLogUtc = $nowUtc.AddSeconds(10)
+                    $fgH = [FairBenchWin]::GetForegroundWindow()
+                    $fgP = [uint32]0
+                    [void][FairBenchWin]::GetWindowThreadProcessId($fgH, [ref]$fgP)
+                    $fgTitle = New-Object System.Text.StringBuilder 256
+                    [void][FairBenchWin]::GetWindowText($fgH, $fgTitle, 256)
+                    $fgClass = New-Object System.Text.StringBuilder 256
+                    [void][FairBenchWin]::GetClassName($fgH, $fgClass, 256)
+                    $gameH = [IntPtr]::Zero
+                    try { if ($winProc) { $winProc.Refresh(); $gameH = $winProc.MainWindowHandle } } catch { }
+                    Write-Host ("  Menu entry: focus wait (game hwnd=0x{0:X} pid={1}; fg hwnd=0x{2:X} pid={3} class='{4}' title='{5}'; draws={6})" -f [int64]$gameH, [int]$winProc.Id, [int64]$fgH, [int]$fgP, $fgClass.ToString(), $fgTitle.ToString(), $draws) -ForegroundColor DarkYellow
+                }
+                $menuFallbackIndex++
+                $nextEnterUtc = $nowUtc.AddSeconds(8)
+            }
+        } else {
+            $inWorldSec = ($nowUtc - $worldReachedAt).TotalSeconds
+            if ($inWorldSec -ge $DurationSec) {
+                Write-Host ("  Pass $passIdx ($passName) measurement completed ({0:N1}s in world)" -f $inWorldSec) -ForegroundColor Green
+                $passCompletedMeasurement = $true
+                $completedElapsedSec = $elapsedSec
+                break
+            }
+            if (-not $NoInput -and $script:DirectorMode -ne 'director') {
+                # Focus lease during measurement (owner decision 2026-12-18):
+                # hold foreground for the whole in-world window so the
+                # PresentMon display/present ratio stays valid (unfocused
+                # display timing skews it: observed pass2 ratio 1.1621
+                # unfocused vs ~1.000 focused). Focus-Window early-returns
+                # when already foreground; menu/load phases outside this
+                # branch only tap every 8s. Retry-throttled on failure.
+                $inputDue = ($nowUtc -ge $nextFocusRetryUtc)
+                if ($inputDue -and $nowUtc -ge $nextFocusRetryUtc) {
+                if (Focus-Window $winProc) {
+                    if ($passIdx -eq 3) {
+                        # Deterministic pass3_city traversal: forward sidewalk sprint/throttle + fixed camera pan pulses.
+                        Send-KeyDown 0x57
+                        if ($CityTraversal -in @('sprint_pan', 'sprint')) { Send-KeyDown 0x10 } else { Send-KeyUp 0x10 }
+                        if ($CityTraversal -in @('sprint_pan', 'throttle_pan')) {
+                            $panPhase = $inWorldSec % 10.0
+                            if ($panPhase -ge 3.0 -and $panPhase -lt 5.0) {
+                                if ($cityPanState -eq 0) { Send-MouseMoveRel 180 0; $cityPanState = 1 }
+                            } elseif ($cityPanState -eq 1) {
+                                Send-MouseMoveRel -180 0; $cityPanState = 0
+                            }
+                        }
+                    } elseif ($passIdx -eq 0 -and $inWorldSec -lt 45) {
+                        if ($inWorldSec -ge $nextMoveNudge) {
+                            Send-KeyTap 0x53 1500
+                            $nextMoveNudge = $inWorldSec + 15
+                        }
+                    } else {
+                        $cyc = $inWorldSec % 30
+                        if ($cyc -lt 20 -and -not $wDown) { Send-KeyDown 0x57; $wDown = $true }
+                        elseif ($cyc -ge 20 -and $wDown) { Send-KeyUp 0x57; $wDown = $false }
+                        if ($inWorldSec -ge $nextMoveNudge) {
+                            Send-KeyTap 0x4C 180
+                            $nextMoveNudge = $inWorldSec + 5
+                        }
+                    }
+                } else {
+                    $nextFocusRetryUtc = $nowUtc.AddSeconds(2)
+                    if ($passIdx -eq 3) { Send-KeyUp 0x57; Send-KeyUp 0x10 }
+                    elseif ($wDown) { Send-KeyUp 0x57; $wDown = $false }
+                }
+                }
+            }
+        }
+
+        # D. Early console parity probe: report-only warning on readback mismatch/downscale
+        if (-not $passAborted -and $nowUtc -ge $nextParityCheckUtc) {
+            $nextParityCheckUtc = $nowUtc.AddSeconds(2)
+            try {
+                if (Test-Path -LiteralPath $passLogPath) {
+                    $probeText = [IO.File]::ReadAllText($passLogPath)
+                    if ($probeText.EndsWith("`n") -and [regex]::IsMatch($probeText, '(?m)readback #\d+:')) {
+                        $probeParity = Test-ConsoleParity $probeText
+                        if (-not $probeParity.held -and -not $AttemptResult.parityWarned) {
+                            Write-Host ("  PARITY_WARN: console parity mismatch during {0}; continuing (report-only) [{1}]" -f $passName, (Format-ParityMismatch $probeParity)) -ForegroundColor Yellow
+                            $AttemptResult.consoleValuesHeld = $false
+                            $AttemptResult.parityWarned = $true
+                            $AttemptResult.parityMismatch = $true
+                        }
+                    }
+                }
+            } catch { }
+        }
+
+        # E. Memory watchdog heartbeat: restart once if it died, else fail
+        # closed. A bench without its watchdog must not keep measuring.
+        if (-not $passAborted -and $nowUtc -ge $nextMemGuardCheckUtc) {
+            $nextMemGuardCheckUtc = $nowUtc.AddSeconds(5)
+            $guardDead = ($script:MemGuardProc -and $script:MemGuardProc.HasExited) -or (-not (Test-MemGuardAlive))
+            if ($guardDead) {
+                Write-Host "  MEMGUARD_WARN: watchdog heartbeat lost during $passName; restarting it" -ForegroundColor Yellow
+                try {
+                    Start-MemGuard
+                } catch {
+                    $guardWhy = "Memory watchdog failed during ${passName}: $($_.Exception.Message)"
+                    Write-Host "  SETUP_FAILED: $guardWhy" -ForegroundColor Red
+                    $AttemptResult.status = 'SETUP_FAILED'
+                    $AttemptResult.elapsedSec = [math]::Round($elapsedSec, 2)
+                    $AttemptResult.reason = $guardWhy
+                    $AttemptResult.reachedWorld = [bool]$worldReachedAt
+                    Write-AtomicJson $AttemptResult $passStatusPath 4
+                    $attemptFailureKind = 'SETUP_FAILED'
+                    $attemptStopReason = $guardWhy
+                    $passAborted = $true
+                    break
+                }
+            }
+        }
+    }
+
+    # The benched build is stopped now; unpublish its pid so the watchdog
+    # has no victim tree between passes.
+    Remove-Item -LiteralPath (Join-Path $runDir 'memguard.pid') -Force -ErrorAction SilentlyContinue
+
+    # Release all injected keys/buttons immediately when leaving the monitor loop
+    try { [void](Release-AllHeldInput) } catch { }
+    $wDown = $false
+
+    # Clean per-pass stop of game, PresentMon, telemetry sampler, and log pump
+    try { if ($activeStopFile) { New-Item -ItemType File -Force -Path $activeStopFile | Out-Null } } catch { }
+    if ($script:ActiveLogPump) {
+        $script:ActiveLogPump.KillTree()
+        $null = $script:ActiveLogPump.WaitForExit(5000)
+        $script:ActiveLogPump.FlushAndClose()
+        $script:ActiveLogPump.Dispose()
+        $script:ActiveLogPump = $null
+    }
+    Get-Process -Name $exeStem -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    if ($script:ActivePmProc) {
+        if (-not $script:ActivePmProc.HasExited) { [void]$script:ActivePmProc.WaitForExit(5000) }
+        if (-not $script:ActivePmProc.HasExited) { Stop-Process -Id $script:ActivePmProc.Id -Force -ErrorAction SilentlyContinue }
+        $script:ActivePmProc = $null
+    }
+    if ($script:ActiveTelProc) {
+        if (-not $script:ActiveTelProc.HasExited) { [void]$script:ActiveTelProc.WaitForExit(4000) }
+        if (-not $script:ActiveTelProc.HasExited) { Stop-Process -Id $script:ActiveTelProc.Id -Force -ErrorAction SilentlyContinue }
+        $script:ActiveTelProc = $null
+    }
+    foreach ($stoppedSession in @(Clear-OrphanEtw)) { $script:StaleEtwStopped.Add($stoppedSession) }
+
+    # Compute PresentMon + HW metrics for this pass.
+    # Ranking FPS only counts the in-world measurement window. When the world
+    # was never reached (crash/hang before world entry), exclude all frame
+    # times from ranking (sentinel) while keeping raw PresentMon row counts
+    # for the gates; raw tokens/loads stay recorded as excludedWindowRows.
+    $metricsStartMs = if ($worldReachedAt) { $measureStartMs } else { 1e15 }
+    try {
+        # Named arguments, not an array splat: an array splat binds
+        # positionally, so '-Mode' landed on the Mode parameter itself
+        # and this call always threw (caught and swallowed), leaving
+        # the in-world window to the full-pass regeneration in finally.
+        & $telScript -Mode Metrics -PresentMonCsv $pmCsvPath -HwCsv $hwCsvPath -OutJson $metricsPath -PassName $passName -MeasureStartMs $metricsStartMs
+    } catch { }
+
+    # Parity gate: a pass only counts as COMPLETED when consoleValuesHeld=true; otherwise cancel run.
+    if ($passCompletedMeasurement -and -not $passAborted) {
+        $finalPassParity = $null
+        try {
+            $pLogTxt = if (Test-Path -LiteralPath $passLogPath) { [IO.File]::ReadAllText($passLogPath) } else { '' }
+            $finalPassParity = Test-ConsoleParity $pLogTxt
+        } catch { $finalPassParity = $null }
+        if ($finalPassParity) {
+            $AttemptResult.logCutFindings = @($finalPassParity.findings | Where-Object { $_.kind -eq 'shortcut_or_override' })
+        }
+        if ($finalPassParity -and $finalPassParity.held) {
+            $AttemptResult.status = 'COMPLETED'
+            $AttemptResult.consoleValuesHeld = $true
+            $AttemptResult.elapsedSec = [math]::Round($completedElapsedSec, 2)
+            $AttemptResult.reason = 'completed'
+            Write-AtomicJson $AttemptResult $passStatusPath 4
+        } elseif ($finalPassParity -and $finalPassParity.noReadback) {
+            Write-Host "  PARITY_UNVERIFIED: no_readback; continuing pass" -ForegroundColor Yellow
+            $AttemptResult.status = 'COMPLETED'
+            $AttemptResult.consoleValuesHeld = $false
+            $AttemptResult.parityUnverified = $true
+            $AttemptResult.elapsedSec = [math]::Round($completedElapsedSec, 2)
+            $AttemptResult.reason = 'completed (parity unverified: no_readback)'
+            Write-AtomicJson $AttemptResult $passStatusPath 4
+        } else {
+            $why = "Console parity check mismatch at $passName; continuing (report-only)"
+            Write-Host ("  PARITY_WARN: {0} [{1}]" -f $why, (Format-ParityMismatch $finalPassParity)) -ForegroundColor Yellow
+            $AttemptResult.status = 'COMPLETED'
+            $AttemptResult.consoleValuesHeld = $false
+            $AttemptResult.parityMismatch = $true
+            $AttemptResult.elapsedSec = [math]::Round($completedElapsedSec, 2)
+            $AttemptResult.reason = 'completed (parity mismatch: consoleValuesHeld=false)'
+            Write-AtomicJson $AttemptResult $passStatusPath 4
+        }
+    }
+    return (& $makeOutcome $passAborted $attemptSetupFailed)
+}
+
 function Resolve-BuildInfoFile([string]$exeFull, [string]$buildName) {
     # Locate the build-info manifest for this build. A re-run name such as
     # vodka-ss-2 (or vodka-sx-055) strips back to the base build name, so its
@@ -1628,6 +2446,8 @@ $manifest = [ordered]@{
     saves           = $saveHashes
     familyManifest  = $manifestHint
     buildInfoPath   = $buildInfoPath
+    restored        = @()
+    ranOnOwnSettings = $false
 }
 Write-AtomicJson $manifest (Join-Path $runDir 'manifest.json') 6
 
@@ -1658,6 +2478,8 @@ foreach ($sm in $saveMap) {
         compileRetries = 0
         compileRetryReason = ''
         attempts      = 0
+        probeCount    = 0
+        culprit       = $null
         logCutFindings = @()
     }
 }
@@ -1694,6 +2516,15 @@ $timelineRoot = if ($TimelineDir) { $TimelineDir } else { Join-Path $KitRoot 'ti
 
 $script:MemGuardStateDir = $runDir
 $script:CompileRetries = 0
+# Crash-switch search state (kit 4 port): bare switch names restored to the
+# build default after a probe bisect found them, the recorded restores for
+# fair.json, and the own-settings fallback. Restores and own-settings mode
+# persist for the rest of the run once triggered, as in kit 4.
+$script:RestoredSwitches = New-Object System.Collections.Generic.List[string]
+$script:Restores = New-Object System.Collections.Generic.List[object]
+$script:RanOnOwnSettings = $false
+$script:UseSettingsIniNow = [bool]$effectiveSettingsIni
+$script:ProbeSeqForPass = 0
 $script:StaleEtwStopped = New-Object System.Collections.Generic.List[string]
 foreach ($stoppedSession in @(Clear-OrphanEtw)) { $script:StaleEtwStopped.Add($stoppedSession) }
 
@@ -1732,676 +2563,191 @@ try {
         $passStartUtc = [DateTime]::UtcNow
         Write-Host "`n--- Starting Pass $passIdx ($passName) ---" -ForegroundColor Yellow
 
-        # Attempt loop for this pass. It normally runs exactly once; the only
-        # way round again is the bounded shader-compile retry at the end of
-        # the body (completed pass, reached the world, in-world avgFps < 5),
-        # which keeps the warmed cache. Setup/launch failures break out of
-        # this loop and are caught by the CANCELLED guard after it, exactly
-        # as they used to break the pass loop.
+        # Attempt/decision loop for this pass. Invoke-PassAttempt runs one
+        # attempt through the shared launch path; this loop then decides in
+        # order: an out of memory stop ends the pass, a completed slow pass
+        # takes the bounded shader-compile retry (cache kept, no crash round
+        # consumed), and a crashed or hung pass goes to the crash-switch
+        # search below. Setup and launch failures return from the attempt
+        # and end the pass here.
         $passAttempt = 0
         $passCompileRetryCount = 0
         $passCompileRetryReason = ''
-        while ($true) {
-        $passAttempt++
-        $passStartUtc = [DateTime]::UtcNow
+        $passProbeCount = 0
+        $passCulprit = $null
+        $crashRound = 1
+        $maxCrashRounds = 4
         $passAborted = $false
-        $passResults[$passName].status = 'PENDING'
-        $passResults[$passName].exitCode = $null
-        $passResults[$passName].exitCodeHex = $null
-        $passResults[$passName].reachedWorld = $false
-        $passResults[$passName].consoleValuesHeld = $null
-        $passResults[$passName].elapsedSec = 0.0
-        $passResults[$passName].reason = ''
-        $passResults[$passName].compileRetries = $passCompileRetryCount
-        $passResults[$passName].compileRetryReason = $passCompileRetryReason
-        $passResults[$passName].attempts = $passAttempt
-        $passResults[$passName].logCutFindings = @()
-        foreach ($staleKey in @('parityWarned', 'parityMismatch', 'parityUnverified', 'directorMode', 'directorReason', 'oom')) {
-            try { $passResults[$passName].Remove($staleKey) } catch { }
-        }
-        Remove-Item -LiteralPath (Join-Path $runDir 'memguard_oom.txt') -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath (Join-Path $runDir 'memguard.pid') -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $pmCsvPath, $pmErrPath -Force -ErrorAction SilentlyContinue
-        Start-MemGuard
-
-        # 1. Setup / Cache Hygiene / Save Injection / Preset Lock
-        $stageDataDir = Join-Path $runDir "data_pass${passIdx}"
-        try {
-            if ($passIdx -eq 0 -and $passAttempt -eq 1) {
-                if ($SkipColdCacheWipe) {
-                    Write-Host "  [Pass 0] Skipping cold cache wipe (-SkipColdCacheWipe dry-run validation only)." -ForegroundColor Yellow
-                    if ($null -eq $cacheCleanReport) {
-                        $cacheCleanReport = New-Object System.Collections.Specialized.OrderedDictionary
-                        $cacheCleanReport['clearedPaths'] = @()
-                        $cacheCleanReport['skippedLockedCount'] = 0
-                        $cacheCleanReport['skipped'] = $true
-                    }
-                } else {
-                    Write-Host "  [Pass 0] Clearing this build's working cache dir for cold G1 check (no system or other-game caches)..."
-                    $cacheCleanReport = Clear-ColdCaches $exeStem $workCacheDir
-                }
-            } else {
-                Write-Host "  [Pass $passIdx] Preserving warmed shader cache."
-            }
-            New-Item -ItemType Directory -Force -Path $workCacheDir | Out-Null
-
-            # Verify save snapshot integrity before restoring
-            $curHash = Hash-DirectoryTree $sm.dir
-            if ($curHash.treeSha256 -ne $saveHashes[$passName].treeSha256) {
-                throw "Save snapshot integrity mismatch for $passName ($($curHash.treeSha256) != $($saveHashes[$passName].treeSha256))"
-            }
-
-            if (Test-Path -LiteralPath $stageDataDir) {
-                Get-ChildItem -LiteralPath $stageDataDir -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $_.IsReadOnly = $false }
-                Remove-Item -LiteralPath $stageDataDir -Recurse -Force
-            }
-            $stage7952 = Join-Path $stageDataDir '7952987A'
-            New-Item -ItemType Directory -Force -Path $stage7952 | Out-Null
-            Copy-Item -Path "$($sm.dir)\7952987A\*" -Destination $stage7952 -Recurse -Force
-
-            # Make save slot blobs read-only in staging too, while writing locked settings.ini when enabled
-            Get-ChildItem -LiteralPath (Join-Path $stage7952 'saves') -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $_.IsReadOnly = $true }
-            if ($effectiveSettingsIni) {
-                $iniPath = Join-Path $stage7952 'settings.ini'
-                if (Test-Path -LiteralPath $iniPath) { (Get-Item -LiteralPath $iniPath).IsReadOnly = $false }
-                $iniLines = foreach ($prop in $cfg.settingsIni.PSObject.Properties) { "$($prop.Name)=$($prop.Value)" }
-                $iniLines | Set-Content -LiteralPath $iniPath -Encoding ascii
-                (Get-Item -LiteralPath $iniPath).IsReadOnly = $true
-            } else {
-                Write-Host "  settings.ini override disabled for this run" -ForegroundColor DarkGray
-            }
-            Enable-PassSettingsStorageWrite $stageDataDir
-        } catch {
-            $errMsg = "Setup/save-restore failed: $($_.Exception.Message)"
-            Write-Host "  SETUP_FAILED: $errMsg" -ForegroundColor Red
-            $passResults[$passName].status = 'SETUP_FAILED'
-            $passResults[$passName].reason = $errMsg
-            Write-AtomicJson $passResults[$passName] $passStatusPath 4
-            $overallStatus = 'CANCELLED'
-            if (-not $failureKind) { $failureKind = 'SETUP_FAILED' }
-            $stoppedAtPass = $passName
-            $stopReason = $errMsg
-            break
-        }
-
-        # 2. Build sanitized ProcessStartInfo environment
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $ExePath
-        $psi.WorkingDirectory = $exeDir
-        $psi.UseShellExecute = $false
-        $psi.CreateNoWindow = $false
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-
-        $argTokens = @('run', "`"$GameExe`"", '--execute', '--console', $Profile)
-        if ($effectiveLaunchArgs.Count -gt 0) { $argTokens += @($effectiveLaunchArgs) }
-        if ($effectiveTitleArgs.Count -gt 0) { $argTokens += @('--') + @($effectiveTitleArgs) }
-        $psi.Arguments = ($argTokens -join ' ')
-
-        # Wipe all fork-specific env prefixes unless in published play.ps1 allowlist
-        $keysToRemove = @()
-        foreach ($k in $psi.EnvironmentVariables.Keys) {
-            foreach ($pfx in $cfg.wipeEnvPrefixes) {
-                if ($k -like "${pfx}_*" -and -not ($playAllowlist -and $playAllowlist.Contains($k))) {
-                    $keysToRemove += $k
-                    break
-                }
-            }
-        }
-        foreach ($k in $keysToRemove) {
-            $psi.EnvironmentVariables.Remove($k)
-            if ($k -notin $wipedEnvVars) { $wipedEnvVars.Add($k) }
-        }
-
-        # Apply console parity switches under detected prefix
-        $setEnv = {
-            param([string]$k, [string]$v)
-            if ([string]::IsNullOrEmpty($v)) {
-                $psi.EnvironmentVariables.Remove($k)
-            } else {
-                $psi.EnvironmentVariables[$k] = $v
-                $appliedEnvVars[$k] = $v
-            }
-        }
-        $bindFile = Join-Path (Split-Path -Parent $KitRoot) 'activity-bench-test-kit-3\builds\bindings.ini'
-        foreach ($pfx in $detectedPrefixes) {
-            foreach ($sw in $cfg.switches) {
-                & $setEnv "${pfx}_$($sw.name)" ([string]$sw.value)
-            }
-            & $setEnv "${pfx}_RESOLUTION" ([string]$cfg.resolution)
-            & $setEnv "${pfx}_DEVICE_TYPE" ([string]$cfg.deviceType)
-            & $setEnv "${pfx}_DATA_DIR" $stageDataDir
-            & $setEnv "${pfx}_CACHE_DIR" $workCacheDir
-            & $setEnv "${pfx}_CONTROLS" 'mnk'
-            & $setEnv "${pfx}_NO_MODS" '1'
-            & $setEnv "${pfx}_MFG_UNLOCKER" '0'
-            & $setEnv "${pfx}_NO_MFG_UNLOCKER" '1'
-            & $setEnv "${pfx}_NVPROFILE" '0'
-            & $setEnv "${pfx}_NZPROFILE" '0'
-            & $setEnv "${pfx}_SUBRENDER_WORKERS" '8'
-            if (Test-Path -LiteralPath $bindFile) { & $setEnv "${pfx}_MNK_BINDINGS" $bindFile }
-
-            if ($RuntimeDir -and (Test-Path -LiteralPath $RuntimeDir)) {
-                if (Test-Path -LiteralPath (Join-Path $RuntimeDir 'dlss')) { & $setEnv "${pfx}_DLSS_PATH" (Join-Path $RuntimeDir 'dlss') }
-                if (Test-Path -LiteralPath (Join-Path $RuntimeDir 'fsr')) { & $setEnv "${pfx}_FSR_PATH" (Join-Path $RuntimeDir 'fsr') }
-                if (Test-Path -LiteralPath (Join-Path $RuntimeDir 'streamline')) { & $setEnv "${pfx}_STREAMLINE_DIR" (Join-Path $RuntimeDir 'streamline') }
-                if (Test-Path -LiteralPath (Join-Path $RuntimeDir 'SDL3.dll')) { & $setEnv "${pfx}_SDL_PATH" $RuntimeDir }
-            }
-        }
-
-        # 3. Launch target process with unbuffered log pump
-        try {
-            $activeLogPump = New-Object FairBenchLogPump($psi, $passLogPath, $fullLogPath, $StallThresholdSec)
-        } catch {
-            $errMsg = "Process launch failed: $($_.Exception.Message)"
-            $passResults[$passName].status = 'SETUP_FAILED'
-            $passResults[$passName].reason = $errMsg
-            Write-AtomicJson $passResults[$passName] $passStatusPath 4
-            $overallStatus = 'CANCELLED'
-            if (-not $failureKind) { $failureKind = 'SETUP_FAILED' }
-            $stoppedAtPass = $passName
-            $stopReason = $errMsg
-            break
-        }
-
-        $rootPid = $activeLogPump.ProcessId
-        Write-Host "  Launched PID=$rootPid ($exeStem)"
-        # Publish the benched root pid for the memory watchdog. This file is
-        # the only way the watchdog finds its victim tree: it never kills by
-        # process name alone, and the file is removed when the pass ends.
-        try { Set-Content -LiteralPath (Join-Path $runDir 'memguard.pid') -Value $rootPid -Encoding ascii } catch { }
-
-        # Connect/inject FairBench Director companion (per pass process); writes mode even if fallback.
-        Disconnect-Director
-        $script:DirectorPassTimeline = ''
-        $script:DirectorReplayStarted = $false
-        if (-not $NoDirector -and -not $script:DirectorUnsupported) {
-            if (Connect-Director $rootPid) {
-                $candTimeline = Join-Path $timelineRoot ("${passName}_spline.json")
-                if (Test-Path -LiteralPath $candTimeline) {
-                    $script:DirectorPassTimeline = $candTimeline
-                    $script:DirectorTimelinePath = $candTimeline
-                    $script:DirectorTimelineSha = (Get-FileHash -LiteralPath $candTimeline -Algorithm SHA256).Hash
-                    $script:DirectorTimelineByPass[$passName] = [ordered]@{ path = $candTimeline; sha256 = $script:DirectorTimelineSha }
-                } else {
-                    $script:DirectorMode = 'input_fallback'
-                    $script:DirectorReason = "timeline missing: $candTimeline"
-                    Disconnect-Director
-                }
-            }
-        }
-        $passResults[$passName].directorMode = $script:DirectorMode
-        $passResults[$passName].directorReason = $script:DirectorReason
-        Write-Host "  Director mode: $($script:DirectorMode) ($($script:DirectorReason))" -ForegroundColor Cyan
-
-        # Start 1 Hz hardware telemetry collector
-        $telScript = Join-Path $KitRoot 'collect_telemetry.ps1'
-        $activeTelProc = Start-Process powershell -ArgumentList @(
-            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$telScript`"",
-            '-Mode', 'Sample', '-TargetPid', $rootPid, '-ProcessName', $exeStem,
-            '-OutCsv', "`"$hwCsvPath`"", '-StopFile', "`"$activeStopFile`""
-        ) -WindowStyle Hidden -PassThru
-
-        # Start PresentMon ETW capture on process. Close any FairBench ETW
-        # session an interrupted earlier run left behind first (ours only:
-        # FairBench_Pass<N>, plus --stop_existing_session below), and drop
-        # this pass's own stale output files in the run directory.
-        if ($pmAvailable -and ($hasEtwRights -or -not $AllowNoEtw)) {
-            foreach ($stoppedSession in @(Clear-OrphanEtw)) { $script:StaleEtwStopped.Add($stoppedSession) }
-            $pmMaxTime = $WorldTimeoutSec + $PassDurationSec + 30
-            try {
-                $pmStartUtc = [DateTime]::UtcNow
-                $activePmProc = Start-Process -FilePath $pmPath -ArgumentList @(
-                    '--process_id', $rootPid,
-                    '--timed', $pmMaxTime,
-                    '--terminate_after_timed',
-                    '--terminate_on_proc_exit',
-                    '--no_console_stats',
-                    '--output_file', "`"$pmCsvPath`"",
-                    '--session_name', "FairBench_Pass${passIdx}",
-                    '--stop_existing_session'
-                ) -WindowStyle Hidden -PassThru -RedirectStandardError $pmErrPath
-            } catch {
-                if (-not $AllowNoEtw) {
-                    $errMsg = "PresentMon attachment failed: $($_.Exception.Message)"
-                    $passResults[$passName].status = 'SETUP_FAILED'
-                    $passResults[$passName].reason = $errMsg
-                    Write-AtomicJson $passResults[$passName] $passStatusPath 4
-                    $overallStatus = 'CANCELLED'
-                    if (-not $failureKind) { $failureKind = 'SETUP_FAILED' }
-                    $stoppedAtPass = $passName
-                    $stopReason = $errMsg
-                    break
-                }
-            }
-        }
-
-        # 4. Monitor pass: fail-fast on crash or >15s hang/present stall
-        $worldReachedAt = $null
-        $lastPresentBytes = 0L
-        $lastActivityUtc = [DateTime]::UtcNow
-        $lastTitleFps = -1.0
-        $lastTelemetryFps = -1
-        $lastTelemetryVram = -1
-        $winProc = $null
-        $nextEnterUtc = ([DateTime]::UtcNow).AddSeconds(12)
-        $nextFocusLogUtc = [DateTime]::MinValue
-        $menuFallbackKeys = @([byte]0x0D, [byte]0x20)
-        $menuFallbackIndex = 0
-        $nextMenuDismissSec = 10.0
-        $menuDismissIndex = 0
-        $wDown = $false
-        $nextMoveNudge = 0.0
-        $passAborted = $false
-        $passCompletedMeasurement = $false
-        $completedElapsedSec = 0.0
-        $nextParityCheckUtc = [DateTime]::UtcNow.AddSeconds(2)
-        $cityPanState = 0
-        $nextFocusRetryUtc = [DateTime]::UtcNow
-        $nextMemGuardCheckUtc = [DateTime]::UtcNow.AddSeconds(5)
-
+        $script:ProbeSeqForPass = 0
         while ($true) {
-            Start-Sleep -Milliseconds 500
-            $nowUtc = [DateTime]::UtcNow
-            $elapsedSec = ($nowUtc - $passStartUtc).TotalSeconds
+            $passAttempt++
+            $attemptOutcome = Invoke-PassAttempt -AttemptResult $passResults[$passName] -passIdx $passIdx -passName $passName -sm $sm -DurationSec $PassDurationSec -RestoreSwitches @($script:RestoredSwitches.ToArray()) -UseSettingsIni ([bool]$script:UseSettingsIniNow) -IsProbe $false -ColdWipeEligible ([bool]($passIdx -eq 0 -and $passAttempt -eq 1)) -AttemptNumber $passAttempt -CompileRetryCount $passCompileRetryCount -CompileRetryReason $passCompileRetryReason -StageDataDir (Join-Path $runDir "data_pass${passIdx}") -passStatusPath $passStatusPath -passLogPath $passLogPath -pmCsvPath $pmCsvPath -pmErrPath $pmErrPath -hwCsvPath $hwCsvPath -metricsPath $metricsPath -activeStopFile $activeStopFile -AppliedEnvVarsTarget $appliedEnvVars
+            $passResults[$passName].compileRetries = $passCompileRetryCount
+            $passResults[$passName].compileRetryReason = $passCompileRetryReason
+            $passResults[$passName].attempts = $passAttempt
+            $passResults[$passName].probeCount = $passProbeCount
+            $passResults[$passName].culprit = $passCulprit
+            try { Write-AtomicJson $passResults[$passName] $passStatusPath 4 } catch { }
 
-            # A0. Memory watchdog stopped the benched build? Checked first,
-            # before the crash path: the watchdog writes its marker before
-            # killing, so an OOM exit is never misread as a plain crash.
-            # This is the pass result; no retry and no switch search follows.
-            $oomMarkerNow = Read-OomMarker
-            if ($oomMarkerNow) {
-                $script:OomMarkerText = $oomMarkerNow
-                $oomSingleLine = ($oomMarkerNow -replace '\r?\n', ' | ')
-                $oomWhy = "Memory watchdog stopped the benched build in $passName (out of memory): $oomSingleLine"
-                Write-Host "  OUT_OF_MEMORY: $oomWhy" -ForegroundColor Red
-                $passResults[$passName].status = 'OUT_OF_MEMORY'
-                $passResults[$passName].elapsedSec = [math]::Round($elapsedSec, 2)
-                $passResults[$passName].reason = $oomWhy
-                $passResults[$passName].reachedWorld = [bool]$worldReachedAt
-                $passResults[$passName].oom = $oomSingleLine
-                Write-AtomicJson $passResults[$passName] $passStatusPath 4
+            # 1. Out of memory is the result: never a retry, never a probe.
+            if ($attemptOutcome.OutOfMemory) {
+                $passAborted = $true
                 $overallStatus = 'CANCELLED'
                 if (-not $failureKind) { $failureKind = 'out_of_memory' }
                 $stoppedAtPass = $passName
-                $stopReason = $oomWhy
-                $passAborted = $true
+                $stopReason = $attemptOutcome.StopReason
                 break
             }
-
-            # A. Process crashed / exited early?
-            if ($activeLogPump.HasExited) {
-                $ec = $activeLogPump.ExitCode
-                $ecHex = ('0x{0:X8}' -f ($ec -band 0xFFFFFFFF))
-                if ($ec -eq 0 -and $worldReachedAt -and (($nowUtc - $worldReachedAt).TotalSeconds -ge $PassDurationSec)) {
-                    # Clean title exit at/after the measurement boundary: the
-                    # measurement window is complete, so this is not a crash.
-                    # (Observed pass3: title logs window-closed/suspends and
-                    # exits 0 right as the in-world duration elapses.)
-                    $inWorldDoneSec = ($nowUtc - $worldReachedAt).TotalSeconds
-                    Write-Host ("  Pass $passIdx ($passName) measurement completed ({0:N1}s in world; title exited cleanly at boundary)" -f $inWorldDoneSec) -ForegroundColor Green
-                    $passCompletedMeasurement = $true
-                    $completedElapsedSec = $elapsedSec
-                    $passResults[$passName].exitCode = $ec
-                    $passResults[$passName].exitCodeHex = $ecHex
-                    break
-                }
-                $msg = "Process exited unexpectedly during $passName with code $ec ($ecHex) after $([math]::Round($elapsedSec,1))s"
-                Write-Host "  CRASHED: $msg" -ForegroundColor Red
-                $passResults[$passName].status = 'CRASHED'
-                $passResults[$passName].exitCode = $ec
-                $passResults[$passName].exitCodeHex = $ecHex
-                $passResults[$passName].elapsedSec = [math]::Round($elapsedSec, 2)
-                $passResults[$passName].reason = $msg
-                $passResults[$passName].reachedWorld = [bool]$worldReachedAt
-                Write-AtomicJson $passResults[$passName] $passStatusPath 4
+            if ($attemptOutcome.SetupFailed) {
+                $passAborted = $true
                 $overallStatus = 'CANCELLED'
-                if (-not $failureKind) { $failureKind = 'CRASHED' }
+                if (-not $failureKind) { $failureKind = 'SETUP_FAILED' }
                 $stoppedAtPass = $passName
-                $stopReason = $msg
-                $passAborted = $true
+                $stopReason = $attemptOutcome.StopReason
                 break
             }
 
-            # B. Activity heartbeat checks (log output, PresentMon CSV growth, window title fps)
-            $logActUtc = [DateTime]::FromFileTimeUtc(0)
-            try { $logActUtc = New-Object DateTime($activeLogPump.LastOutputUtcTicks, [DateTimeKind]::Utc) } catch { }
-            if ($logActUtc -gt $lastActivityUtc) { $lastActivityUtc = $logActUtc }
-
-            if (Test-Path -LiteralPath $pmCsvPath) {
-                try {
-                    $len = (Get-Item -LiteralPath $pmCsvPath).Length
-                    if ($len -gt $lastPresentBytes) {
-                        $lastPresentBytes = $len
-                        $lastActivityUtc = $nowUtc
-                    }
-                } catch { }
-            }
-
-            $winProc = Resolve-GameWindowProc $rootPid
-            $fps, $draws, $title = Get-WindowTitleMetrics $winProc
-            $logFps = $activeLogPump.LatestFps
-            $logDraws = $activeLogPump.LatestDraws
-            $logVram = $activeLogPump.LatestVramMb
-            if ($logFps -gt 0) { $fps = $logFps }
-            if ($logDraws -gt $draws) { $draws = $logDraws }
-            if ($fps -gt 0 -and $fps -ne $lastTitleFps) {
-                $lastTitleFps = $fps
-                $lastActivityUtc = $nowUtc
-            }
-            if ($logFps -gt 0 -and ($logFps -ne $lastTelemetryFps -or $logVram -ne $lastTelemetryVram)) {
-                $lastTelemetryFps = $logFps
-                $lastTelemetryVram = $logVram
-                if ($logVram -gt 0) { Write-Host ("  Telemetry fps={0} vram={1} MB" -f $logFps, $logVram) }
-                else { Write-Host ("  Telemetry fps={0}" -f $logFps) }
-            }
-
-            # Check fatal DXGI device removal or >15s hang/stall
-            $silentSec = ($nowUtc - $lastActivityUtc).TotalSeconds
-            if ($activeLogPump.FenceStallHit -or $silentSec -gt $StallThresholdSec) {
-                $why = if ($activeLogPump.FenceStallHit) {
-                    "Fatal GPU/fence stall detected: $($activeLogPump.FenceStallLine)"
-                } else {
-                    "Hang / Present stall watchdog triggered: no frames/presents or log heartbeats for $([math]::Round($silentSec,1))s (> ${StallThresholdSec}s)"
-                }
-                Write-Host "  HUNG_TIMEOUT: $why" -ForegroundColor Red
-                $passResults[$passName].status = 'HUNG_TIMEOUT'
-                $passResults[$passName].elapsedSec = [math]::Round($elapsedSec, 2)
-                $passResults[$passName].reason = $why
-                $passResults[$passName].reachedWorld = [bool]$worldReachedAt
-                Write-AtomicJson $passResults[$passName] $passStatusPath 4
-                $overallStatus = 'CANCELLED'
-                if (-not $failureKind) { $failureKind = 'HUNG_TIMEOUT' }
-                $stoppedAtPass = $passName
-                $stopReason = $why
-                $passAborted = $true
-                break
-            }
-
-            # C. World entry & measurement window
-            if (-not $worldReachedAt) {
-                if ($draws -ge 200) {
-                    $worldReachedAt = $nowUtc
-                    # Ranking FPS excludes pre-world (menu/loading) frames: the
-                    # PresentMon window starts at world entry (TimeInMs base is
-                    # the capture start recorded just before PresentMon began).
-                    $measureStartMs = if ($pmStartUtc) { [math]::Max(0.0, ($worldReachedAt - $pmStartUtc).TotalMilliseconds) } else { 0.0 }
-                    $passResults[$passName].reachedWorld = $true
-                    Write-Host ("  In world after {0:N1}s (draws={1}, fps={2})" -f $elapsedSec, $draws, $fps) -ForegroundColor Green
-                    if ($script:DirectorMode -eq 'director' -and $script:DirectorPassTimeline) {
-                        $replayResp = Send-DirectorCommand @{ cmd = 'replay'; timeline = $script:DirectorPassTimeline; duration = [double]$PassDurationSec }
-                        if ($replayResp -and $replayResp.ok) {
-                            $script:DirectorReplayStarted = $true
-                            $passResults[$passName].directorMode = 'director'
-                            Write-Host "  Director replay started (Catmull-Rom, seeded 1337): $($script:DirectorPassTimeline)" -ForegroundColor Green
-                        } else {
-                            $script:DirectorMode = 'input_fallback'
-                            $script:DirectorReason = if ($replayResp -and $replayResp.reason) { [string]$replayResp.reason } else { 'director replay rejected' }
-                            $passResults[$passName].directorMode = 'input_fallback'
-                            $passResults[$passName].directorReason = $script:DirectorReason
-                            Disconnect-Director
-                            Write-Host "  Director replay unavailable ($($script:DirectorReason)); falling back to input path" -ForegroundColor Yellow
-                        }
-                    }
-                } elseif ($elapsedSec -ge $WorldTimeoutSec) {
-                    $why = "World load timeout exceeded (${WorldTimeoutSec}s)"
-                    Write-Host "  HUNG_TIMEOUT: $why" -ForegroundColor Red
-                    $passResults[$passName].status = 'HUNG_TIMEOUT'
-                    $passResults[$passName].elapsedSec = [math]::Round($elapsedSec, 2)
-                    $passResults[$passName].reason = $why
-                    Write-AtomicJson $passResults[$passName] $passStatusPath 4
-                    $overallStatus = 'CANCELLED'
-                    if (-not $failureKind) { $failureKind = 'HUNG_TIMEOUT' }
-                    $stoppedAtPass = $passName
-                    $stopReason = $why
-                    $passAborted = $true
-                    break
-                } elseif (-not $NoInput -and $effectiveMenuDismiss.Count -gt 0 -and $menuDismissIndex -lt $effectiveMenuDismiss.Count -and $elapsedSec -ge $nextMenuDismissSec -and $draws -ge 0 -and $draws -lt 50) {
-                    $dismissKey = [string]$effectiveMenuDismiss[$menuDismissIndex]
-                    $dismissVk = ConvertTo-VirtualKey $dismissKey
-                    if ($dismissVk -lt 0) {
-                        Write-Host "  Menu dismiss: ignoring unknown key '$dismissKey'" -ForegroundColor Yellow
-                        $menuDismissIndex++
-                        $nextMenuDismissSec = $elapsedSec + 1
-                    } elseif (Focus-Window $winProc) {
-                        Send-KeyTap ([byte]$dismissVk) 120
-                        Write-Host ("  Menu dismiss: sent {0} (vk=0x{1:X2}) [{2}/{3}]" -f $dismissKey, [int]$dismissVk, ($menuDismissIndex + 1), $effectiveMenuDismiss.Count) -ForegroundColor DarkGray
-                        $menuDismissIndex++
-                        $nextMenuDismissSec = $elapsedSec + 3
-                    } else {
-                        $nextMenuDismissSec = $elapsedSec + 2
-                    }
-                } elseif (-not $NoInput -and $nowUtc -ge $nextEnterUtc -and $draws -ge 0 -and $draws -lt 50) {
-                    # Built-in menu entry rotates Enter and Space: builds run with the bench
-                    # bindings file confirm on Enter (A=Enter), while builds on their own
-                    # default keybinds confirm on Space (keycaps menu state A=Space).
-                    $entryVk = $menuFallbackKeys[$menuFallbackIndex % $menuFallbackKeys.Count]
-                    if (Focus-Window $winProc) {
-                        Send-KeyTap $entryVk 120
-                        Write-Host ("  Menu entry: sent vk=0x{0:X2}" -f [int]$entryVk) -ForegroundColor DarkGray
-                    } elseif ($nowUtc -ge $nextFocusLogUtc) {
-                        $nextFocusLogUtc = $nowUtc.AddSeconds(10)
-                        $fgH = [FairBenchWin]::GetForegroundWindow()
-                        $fgP = [uint32]0
-                        [void][FairBenchWin]::GetWindowThreadProcessId($fgH, [ref]$fgP)
-                        $fgTitle = New-Object System.Text.StringBuilder 256
-                        [void][FairBenchWin]::GetWindowText($fgH, $fgTitle, 256)
-                        $fgClass = New-Object System.Text.StringBuilder 256
-                        [void][FairBenchWin]::GetClassName($fgH, $fgClass, 256)
-                        $gameH = [IntPtr]::Zero
-                        try { if ($winProc) { $winProc.Refresh(); $gameH = $winProc.MainWindowHandle } } catch { }
-                        Write-Host ("  Menu entry: focus wait (game hwnd=0x{0:X} pid={1}; fg hwnd=0x{2:X} pid={3} class='{4}' title='{5}'; draws={6})" -f [int64]$gameH, [int]$winProc.Id, [int64]$fgH, [int]$fgP, $fgClass.ToString(), $fgTitle.ToString(), $draws) -ForegroundColor DarkYellow
-                    }
-                    $menuFallbackIndex++
-                    $nextEnterUtc = $nowUtc.AddSeconds(8)
-                }
-            } else {
-                $inWorldSec = ($nowUtc - $worldReachedAt).TotalSeconds
-                if ($inWorldSec -ge $PassDurationSec) {
-                    Write-Host ("  Pass $passIdx ($passName) measurement completed ({0:N1}s in world)" -f $inWorldSec) -ForegroundColor Green
-                    $passCompletedMeasurement = $true
-                    $completedElapsedSec = $elapsedSec
-                    break
-                }
-                if (-not $NoInput -and $script:DirectorMode -ne 'director') {
-                    # Focus lease during measurement (owner decision 2026-12-18):
-                    # hold foreground for the whole in-world window so the
-                    # PresentMon display/present ratio stays valid (unfocused
-                    # display timing skews it: observed pass2 ratio 1.1621
-                    # unfocused vs ~1.000 focused). Focus-Window early-returns
-                    # when already foreground; menu/load phases outside this
-                    # branch only tap every 8s. Retry-throttled on failure.
-                    $inputDue = ($nowUtc -ge $nextFocusRetryUtc)
-                    if ($inputDue -and $nowUtc -ge $nextFocusRetryUtc) {
-                    if (Focus-Window $winProc) {
-                        if ($passIdx -eq 3) {
-                            # Deterministic pass3_city traversal: forward sidewalk sprint/throttle + fixed camera pan pulses.
-                            Send-KeyDown 0x57
-                            if ($CityTraversal -in @('sprint_pan', 'sprint')) { Send-KeyDown 0x10 } else { Send-KeyUp 0x10 }
-                            if ($CityTraversal -in @('sprint_pan', 'throttle_pan')) {
-                                $panPhase = $inWorldSec % 10.0
-                                if ($panPhase -ge 3.0 -and $panPhase -lt 5.0) {
-                                    if ($cityPanState -eq 0) { Send-MouseMoveRel 180 0; $cityPanState = 1 }
-                                } elseif ($cityPanState -eq 1) {
-                                    Send-MouseMoveRel -180 0; $cityPanState = 0
-                                }
-                            }
-                        } elseif ($passIdx -eq 0 -and $inWorldSec -lt 45) {
-                            if ($inWorldSec -ge $nextMoveNudge) {
-                                Send-KeyTap 0x53 1500
-                                $nextMoveNudge = $inWorldSec + 15
-                            }
-                        } else {
-                            $cyc = $inWorldSec % 30
-                            if ($cyc -lt 20 -and -not $wDown) { Send-KeyDown 0x57; $wDown = $true }
-                            elseif ($cyc -ge 20 -and $wDown) { Send-KeyUp 0x57; $wDown = $false }
-                            if ($inWorldSec -ge $nextMoveNudge) {
-                                Send-KeyTap 0x4C 180
-                                $nextMoveNudge = $inWorldSec + 5
-                            }
-                        }
-                    } else {
-                        $nextFocusRetryUtc = $nowUtc.AddSeconds(2)
-                        if ($passIdx -eq 3) { Send-KeyUp 0x57; Send-KeyUp 0x10 }
-                        elseif ($wDown) { Send-KeyUp 0x57; $wDown = $false }
-                    }
-                    }
-                }
-            }
-
-            # D. Early console parity probe: report-only warning on readback mismatch/downscale
-            if (-not $passAborted -and $nowUtc -ge $nextParityCheckUtc) {
-                $nextParityCheckUtc = $nowUtc.AddSeconds(2)
-                try {
-                    if (Test-Path -LiteralPath $passLogPath) {
-                        $probeText = [IO.File]::ReadAllText($passLogPath)
-                        if ($probeText.EndsWith("`n") -and [regex]::IsMatch($probeText, '(?m)readback #\d+:')) {
-                            $probeParity = Test-ConsoleParity $probeText
-                            if (-not $probeParity.held -and -not $passResults[$passName].parityWarned) {
-                                Write-Host ("  PARITY_WARN: console parity mismatch during {0}; continuing (report-only) [{1}]" -f $passName, (Format-ParityMismatch $probeParity)) -ForegroundColor Yellow
-                                $passResults[$passName].consoleValuesHeld = $false
-                                $passResults[$passName].parityWarned = $true
-                                $passResults[$passName].parityMismatch = $true
-                            }
-                        }
-                    }
-                } catch { }
-            }
-
-            # E. Memory watchdog heartbeat: restart once if it died, else fail
-            # closed. A bench without its watchdog must not keep measuring.
-            if (-not $passAborted -and $nowUtc -ge $nextMemGuardCheckUtc) {
-                $nextMemGuardCheckUtc = $nowUtc.AddSeconds(5)
-                $guardDead = ($script:MemGuardProc -and $script:MemGuardProc.HasExited) -or (-not (Test-MemGuardAlive))
-                if ($guardDead) {
-                    Write-Host "  MEMGUARD_WARN: watchdog heartbeat lost during $passName; restarting it" -ForegroundColor Yellow
+            $passAborted = [bool]$attemptOutcome.Aborted
+            if (-not $passAborted) {
+                # 2. Shader-compile retry (existing semantics, shared budget
+                # of 3, cache kept; runs BEFORE any crash search and does not
+                # consume a crash-search round).
+                $avgFpsRetry = $null
+                if (Test-Path -LiteralPath $metricsPath) {
                     try {
-                        Start-MemGuard
-                    } catch {
-                        $guardWhy = "Memory watchdog failed during ${passName}: $($_.Exception.Message)"
-                        Write-Host "  SETUP_FAILED: $guardWhy" -ForegroundColor Red
-                        $passResults[$passName].status = 'SETUP_FAILED'
-                        $passResults[$passName].elapsedSec = [math]::Round($elapsedSec, 2)
-                        $passResults[$passName].reason = $guardWhy
-                        $passResults[$passName].reachedWorld = [bool]$worldReachedAt
-                        Write-AtomicJson $passResults[$passName] $passStatusPath 4
-                        $overallStatus = 'CANCELLED'
-                        if (-not $failureKind) { $failureKind = 'SETUP_FAILED' }
-                        $stoppedAtPass = $passName
-                        $stopReason = $guardWhy
-                        $passAborted = $true
-                        break
-                    }
+                        $metricsRetry = Get-Content -LiteralPath $metricsPath -Raw | ConvertFrom-Json
+                        $avgFpsRetry = $metricsRetry.presentmon.avgFps
+                    } catch { }
+                }
+                $retryReason = Get-BlackPassRetryReason -CompletedMeasurement $attemptOutcome.CompletedMeasurement -Aborted $attemptOutcome.Aborted -ReachedWorld ([bool]$attemptOutcome.ReachedWorld) -AvgFps $avgFpsRetry -CompileRetries $script:CompileRetries
+                if ($retryReason) {
+                    $script:CompileRetries++
+                    $passCompileRetryCount++
+                    $passCompileRetryReason = "$retryReason (retry $passCompileRetryCount for this pass, run budget $script:CompileRetries of 3; cache kept, no switch blamed)"
+                    $passResults[$passName].compileRetries = $passCompileRetryCount
+                    $passResults[$passName].compileRetryReason = $passCompileRetryReason
+                    Write-Host "  COMPILE_RETRY: $passName $passCompileRetryReason" -ForegroundColor Yellow
+                    try { Write-AtomicJson $passResults[$passName] $passStatusPath 4 } catch { }
+                    continue
+                }
+                break
+            }
+
+            # Aborted below here. Only a crash, a hang or a pass that never
+            # reached the world triggers the crash-switch search. Setup
+            # failures returned above. This kit takes no screenshots yet, so
+            # there is no black-picture trigger (that arrives with Gap 3);
+            # a completed slow pass is handled by the compile retry above.
+            if ($attemptOutcome.Status -notin @('CRASHED', 'HUNG_TIMEOUT')) {
+                $overallStatus = 'CANCELLED'
+                if (-not $failureKind) { $failureKind = $attemptOutcome.FailureKind }
+                $stoppedAtPass = $passName
+                $stopReason = $attemptOutcome.StopReason
+                break
+            }
+            if ($script:RanOnOwnSettings) {
+                Write-Host "  $passName crashed on its own defaults too: that crash is the result" -ForegroundColor Red
+                $overallStatus = 'CANCELLED'
+                if (-not $failureKind) { $failureKind = $attemptOutcome.FailureKind }
+                $stoppedAtPass = $passName
+                $stopReason = $attemptOutcome.StopReason
+                break
+            }
+
+            # 3. Crash-switch search. Each probe is a fresh-save 120 s
+            # attempt of this same pass whose env restores the candidate
+            # switches (empty value = variable removed = build default).
+            # Find-CrashCulprit holds the pure bisect rules; probing stops
+            # at once if a probe runs out of memory.
+            Write-Host "  CRASH_SEARCH: $passName failed ($($attemptOutcome.Status)): looking for the fair switch it cannot take" -ForegroundColor Yellow
+            $forcedSwitches = @(Get-FairForcedSwitches @($cfg.switches) @($script:RestoredSwitches.ToArray()))
+            $probeFunc = {
+                param([string[]]$RestoreList)
+                $script:ProbeSeqForPass++
+                $seq = $script:ProbeSeqForPass
+                $probeResult = [ordered]@{}
+                $probeOutcome = Invoke-PassAttempt -AttemptResult $probeResult -passIdx $passIdx -passName $passName -sm $sm -DurationSec $ProbeDurationSec -RestoreSwitches $RestoreList -UseSettingsIni ([bool]$script:UseSettingsIniNow) -IsProbe $true -ColdWipeEligible $false -AttemptNumber 0 -CompileRetryCount 0 -CompileRetryReason '' -StageDataDir (Join-Path $runDir "data_pass${passIdx}_probe${seq}") -passStatusPath (Join-Path $runDir "pass${passIdx}_probe${seq}_status.json") -passLogPath (Join-Path $runLogsDir "runtime_pass${passIdx}_probe${seq}.log") -pmCsvPath (Join-Path $runDir "presentmon_pass${passIdx}_probe${seq}.csv") -pmErrPath (Join-Path $runLogsDir "presentmon_pass${passIdx}_probe${seq}.err.log") -hwCsvPath (Join-Path $runDir "hw_telemetry_pass${passIdx}_probe${seq}.csv") -metricsPath (Join-Path $runDir "metrics_pass${passIdx}_probe${seq}.json") -activeStopFile (Join-Path $runDir "telemetry_stop_pass${passIdx}_probe${seq}.flag") -AppliedEnvVarsTarget ([ordered]@{})
+                return [pscustomobject]@{
+                    Passed      = [bool]($probeOutcome.CompletedMeasurement -and -not $probeOutcome.Aborted -and $probeOutcome.Status -eq 'COMPLETED')
+                    OutOfMemory = [bool]$probeOutcome.OutOfMemory
+                    Status      = $probeOutcome.Status
+                    Reason      = $probeOutcome.Reason
                 }
             }
-        }
+            $search = Find-CrashCulprit -Candidates $forcedSwitches -AlreadyRestored @($script:RestoredSwitches.ToArray()) -Probe $probeFunc
+            $passProbeCount += [int]$search.ProbeCount
+            $passResults[$passName].probeCount = $passProbeCount
 
-        # The benched build is stopped now; unpublish its pid so the watchdog
-        # has no victim tree between passes.
-        Remove-Item -LiteralPath (Join-Path $runDir 'memguard.pid') -Force -ErrorAction SilentlyContinue
-
-        # Release all injected keys/buttons immediately when leaving the monitor loop
-        try { [void](Release-AllHeldInput) } catch { }
-        $wDown = $false
-
-        # Clean per-pass stop of game, PresentMon, telemetry sampler, and log pump
-        try { if ($activeStopFile) { New-Item -ItemType File -Force -Path $activeStopFile | Out-Null } } catch { }
-        if ($activeLogPump) {
-            $activeLogPump.KillTree()
-            $null = $activeLogPump.WaitForExit(5000)
-            $activeLogPump.FlushAndClose()
-            $activeLogPump.Dispose()
-            $activeLogPump = $null
-        }
-        Get-Process -Name $exeStem -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-        if ($activePmProc) {
-            if (-not $activePmProc.HasExited) { [void]$activePmProc.WaitForExit(5000) }
-            if (-not $activePmProc.HasExited) { Stop-Process -Id $activePmProc.Id -Force -ErrorAction SilentlyContinue }
-            $activePmProc = $null
-        }
-        if ($activeTelProc) {
-            if (-not $activeTelProc.HasExited) { [void]$activeTelProc.WaitForExit(4000) }
-            if (-not $activeTelProc.HasExited) { Stop-Process -Id $activeTelProc.Id -Force -ErrorAction SilentlyContinue }
-            $activeTelProc = $null
-        }
-        foreach ($stoppedSession in @(Clear-OrphanEtw)) { $script:StaleEtwStopped.Add($stoppedSession) }
-
-        # Compute PresentMon + HW metrics for this pass.
-        # Ranking FPS only counts the in-world measurement window. When the world
-        # was never reached (crash/hang before world entry), exclude all frame
-        # times from ranking (sentinel) while keeping raw PresentMon row counts
-        # for the gates; raw tokens/loads stay recorded as excludedWindowRows.
-        $metricsStartMs = if ($worldReachedAt) { $measureStartMs } else { 1e15 }
-        try {
-            # Named arguments, not an array splat: an array splat binds
-            # positionally, so '-Mode' landed on the Mode parameter itself
-            # and this call always threw (caught and swallowed), leaving
-            # the in-world window to the full-pass regeneration in finally.
-            & $telScript -Mode Metrics -PresentMonCsv $pmCsvPath -HwCsv $hwCsvPath -OutJson $metricsPath -PassName $passName -MeasureStartMs $metricsStartMs
-        } catch { }
-
-        # Parity gate: a pass only counts as COMPLETED when consoleValuesHeld=true; otherwise cancel run.
-        if ($passCompletedMeasurement -and -not $passAborted) {
-            $finalPassParity = $null
-            try {
-                $pLogTxt = if (Test-Path -LiteralPath $passLogPath) { [IO.File]::ReadAllText($passLogPath) } else { '' }
-                $finalPassParity = Test-ConsoleParity $pLogTxt
-            } catch { $finalPassParity = $null }
-            if ($finalPassParity) {
-                $passResults[$passName].logCutFindings = @($finalPassParity.findings | Where-Object { $_.kind -eq 'shortcut_or_override' })
+            if ($search.OutOfMemory) {
+                # A probe ran out of memory: abort probes at once, that is
+                # this run's result, delivered like any out-of-memory stop.
+                $oomProbeWhy = "Memory watchdog stopped a crash-search probe in $passName (out of memory)"
+                if ($script:OomMarkerText) { $oomProbeWhy += ": $(($script:OomMarkerText -replace '\r?\n', ' | '))" }
+                Write-Host "  OUT_OF_MEMORY: $oomProbeWhy; probes aborted" -ForegroundColor Red
+                $passResults[$passName].status = 'OUT_OF_MEMORY'
+                $passResults[$passName].reason = $oomProbeWhy
+                if ($script:OomMarkerText) { $passResults[$passName].oom = ($script:OomMarkerText -replace '\r?\n', ' | ') }
+                try { Write-AtomicJson $passResults[$passName] $passStatusPath 4 } catch { }
+                $passAborted = $true
+                $overallStatus = 'CANCELLED'
+                if (-not $failureKind) { $failureKind = 'out_of_memory' }
+                $stoppedAtPass = $passName
+                $stopReason = $oomProbeWhy
+                break
             }
-            if ($finalPassParity -and $finalPassParity.held) {
-                $passResults[$passName].status = 'COMPLETED'
-                $passResults[$passName].consoleValuesHeld = $true
-                $passResults[$passName].elapsedSec = [math]::Round($completedElapsedSec, 2)
-                $passResults[$passName].reason = 'completed'
-                Write-AtomicJson $passResults[$passName] $passStatusPath 4
-            } elseif ($finalPassParity -and $finalPassParity.noReadback) {
-                Write-Host "  PARITY_UNVERIFIED: no_readback; continuing pass" -ForegroundColor Yellow
-                $passResults[$passName].status = 'COMPLETED'
-                $passResults[$passName].consoleValuesHeld = $false
-                $passResults[$passName].parityUnverified = $true
-                $passResults[$passName].elapsedSec = [math]::Round($completedElapsedSec, 2)
-                $passResults[$passName].reason = 'completed (parity unverified: no_readback)'
-                Write-AtomicJson $passResults[$passName] $passStatusPath 4
-            } else {
-                $why = "Console parity check mismatch at $passName; continuing (report-only)"
-                Write-Host ("  PARITY_WARN: {0} [{1}]" -f $why, (Format-ParityMismatch $finalPassParity)) -ForegroundColor Yellow
-                $passResults[$passName].status = 'COMPLETED'
-                $passResults[$passName].consoleValuesHeld = $false
-                $passResults[$passName].parityMismatch = $true
-                $passResults[$passName].elapsedSec = [math]::Round($completedElapsedSec, 2)
-                $passResults[$passName].reason = 'completed (parity mismatch: consoleValuesHeld=false)'
-                Write-AtomicJson $passResults[$passName] $passStatusPath 4
-            }
-        }
 
-        # Shader-compile retry: a completed pass that reached the world but
-        # averaged under 5 fps in world is still making its first shaders.
-        # Run the same pass again with the cache kept (the cold wipe only
-        # fires on attempt 1), bounded by the shared run budget of 3.
-        # Crashed, hung, aborted and out-of-memory passes never retry here.
-        if ($passCompletedMeasurement -and -not $passAborted) {
-            $avgFpsRetry = $null
-            if (Test-Path -LiteralPath $metricsPath) {
-                try {
-                    $metricsRetry = Get-Content -LiteralPath $metricsPath -Raw | ConvertFrom-Json
-                    $avgFpsRetry = $metricsRetry.presentmon.avgFps
-                } catch { }
-            }
-            $retryReason = Get-BlackPassRetryReason -CompletedMeasurement $passCompletedMeasurement -Aborted $passAborted -ReachedWorld ([bool]$passResults[$passName].reachedWorld) -AvgFps $avgFpsRetry -CompileRetries $script:CompileRetries
-            if ($retryReason) {
-                $script:CompileRetries++
-                $passCompileRetryCount++
-                $passCompileRetryReason = "$retryReason (retry $passCompileRetryCount for this pass, run budget $script:CompileRetries of 3; cache kept, no switch blamed)"
-                $passResults[$passName].compileRetries = $passCompileRetryCount
-                $passResults[$passName].compileRetryReason = $passCompileRetryReason
-                Write-Host "  COMPILE_RETRY: $passName $passCompileRetryReason" -ForegroundColor Yellow
+            if ($search.Culprit) {
+                $passCulprit = [string]$search.Culprit
+                $passResults[$passName].culprit = $passCulprit
+                $script:RestoredSwitches.Add($passCulprit)
+                $script:Restores.Add([ordered]@{ switch = $passCulprit; pass = $passName; why = 'crash-switch search probe bisect found this switch; restored to the build default' })
+                foreach ($pfx in $detectedPrefixes) { try { $null = $appliedEnvVars.Remove("${pfx}_$passCulprit") } catch { } }
+                Write-Host "  CRASH_SWITCH: $passName cannot take the fair value of $passCulprit; restored to the build default, pass runs again (round $crashRound of $maxCrashRounds, probes so far $passProbeCount)" -ForegroundColor Yellow
+                try { Write-AtomicJson $passResults[$passName] $passStatusPath 4 } catch { }
+                if ($crashRound -ge $maxCrashRounds) {
+                    # Kit 4 parity: the culprit is recorded for later passes
+                    # but this pass has no rerun round left; its crash stands.
+                    $passAborted = $true
+                    $overallStatus = 'CANCELLED'
+                    if (-not $failureKind) { $failureKind = $attemptOutcome.FailureKind }
+                    $stoppedAtPass = $passName
+                    $stopReason = $attemptOutcome.StopReason
+                    break
+                }
+                $crashRound++
                 continue
             }
-        }
-        break
-        } # end pass attempt loop
+
+            # 4. No culprit switch, even with every fair switch restored:
+            # run on the build's own settings once (stop injecting the
+            # console settings.ini) and rerun. If that also fails, the
+            # RanOnOwnSettings guard above makes that crash the result.
+            $wasInjectingSettings = [bool]$script:UseSettingsIniNow
+            $script:RanOnOwnSettings = $true
+            $script:UseSettingsIniNow = $false
+            if ($wasInjectingSettings) {
+                $script:Restores.Add([ordered]@{ switch = 'console settings (settings.ini)'; pass = $passName; why = "crash-switch search found no culprit switch (probes $passProbeCount); running on the build's own settings" })
+                Write-Host "  OWN_SETTINGS: $passName crashed with every fair switch restored too; running on the build's own settings instead of the console settings (round $crashRound of $maxCrashRounds)" -ForegroundColor Yellow
+                try { Write-AtomicJson $passResults[$passName] $passStatusPath 4 } catch { }
+                if ($crashRound -ge $maxCrashRounds) {
+                    $passAborted = $true
+                    $overallStatus = 'CANCELLED'
+                    if (-not $failureKind) { $failureKind = $attemptOutcome.FailureKind }
+                    $stoppedAtPass = $passName
+                    $stopReason = $attemptOutcome.StopReason
+                    break
+                }
+                $crashRound++
+                continue
+            }
+            Write-Host "  $passName crashed with every fair switch restored and no console settings.ini being injected anyway: that crash is the result" -ForegroundColor Red
+            $passAborted = $true
+            $overallStatus = 'CANCELLED'
+            if (-not $failureKind) { $failureKind = $attemptOutcome.FailureKind }
+            $stoppedAtPass = $passName
+            $stopReason = $attemptOutcome.StopReason
+            break
+        } # end pass attempt/decision loop
 
         if ($passAborted) {
             # Fail-fast: mark remaining scheduled passes as SKIPPED and exit loop immediately
@@ -2545,6 +2891,8 @@ finally {
         report        = $script:OomMarkerText
     }
     $fairObj['compileRetries'] = [int]$script:CompileRetries
+    $fairObj['restored'] = @($script:Restores.ToArray())
+    $fairObj['ranOnOwnSettings'] = [bool]$script:RanOnOwnSettings
     $fairObj['staleEtwCleanup'] = [ordered]@{
         scope           = 'FairBench_Pass<N> ETW sessions and this run directory only'
         stoppedSessions = @(if ($script:StaleEtwStopped) { @($script:StaleEtwStopped | Select-Object -Unique) })
@@ -2668,6 +3016,8 @@ finally {
         failureKind        = $failureKind
         outOfMemory        = [bool]$isOomResult
         compileRetries     = [int]$script:CompileRetries
+        restored           = @($script:Restores.ToArray())
+        ranOnOwnSettings   = [bool]$script:RanOnOwnSettings
         cancelled          = ($overallStatus -eq 'CANCELLED')
         stoppedAtPass      = $stoppedAtPass
         stopReason         = $stopReason
@@ -2694,6 +3044,8 @@ finally {
         failureKind    = $failureKind
         outOfMemory    = [bool]$isOomResult
         compileRetries = [int]$script:CompileRetries
+        restored       = @($script:Restores.ToArray())
+        ranOnOwnSettings = [bool]$script:RanOnOwnSettings
         cancelled      = ($overallStatus -eq 'CANCELLED')
         stoppedAtPass  = $stoppedAtPass
         stopReason     = $stopReason
@@ -2818,6 +3170,8 @@ finally {
     $manifest['resultsScreen'] = [ordered]@{ json = 'results_screen.json'; png = 'results_screen.png' }
     $manifest['appliedEnvVars'] = $appliedEnvVars
     $manifest['compileRetries'] = [int]$script:CompileRetries
+    $manifest['restored'] = @($script:Restores.ToArray())
+    $manifest['ranOnOwnSettings'] = [bool]$script:RanOnOwnSettings
     Write-AtomicJson $manifest (Join-Path $runDir 'manifest.json') 6
     try { Write-ResultsScreenArtifacts } catch { Write-Host "WARNING: results_screen generation failed: $($_.Exception.Message)" -ForegroundColor Yellow }
 

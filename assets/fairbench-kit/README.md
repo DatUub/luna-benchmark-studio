@@ -141,6 +141,24 @@ and the run-level `compileRetries` in `fair.json`, `run_summary.json`, `crash_re
 `manifest.json` record what happened. Crashed, hung, aborted and out-of-memory passes never
 retry through this path, and a retried pass0 does not re-run the cold cache wipe.
 
+### Crash-switch search and fair restore
+
+When a pass fails after the shader-compile retries above, and the failure is a crash, a hang or a pass that never reached the world, the runner looks for the fair switch the build cannot take before it gives up on the pass. Setup failures do not trigger the search. This kit takes no screenshots yet, so there is no black picture trigger. That check arrives with the screenshot work in Gap 3, and a completed slow pass is handled by the compile retry instead.
+
+The candidate list is every switch in the profile config with a non-empty value, minus switches already restored earlier in the run. Restoring a switch means its env variable is absent from the launched process, so the build keeps its own default. A restored bare name is removed under every detected prefix. Empty config values are never candidates because they already mean the build default.
+
+Each probe is a fresh save copy of the same pass run for 120 s by default through the same launch path as a normal pass. The `-ProbeDurationSec` parameter changes that length. A probe env restores the already restored switches plus the candidate subset for that probe. Probe stage folders, logs, metrics and status files use their own probe names, so a probe never overwrites the real pass result. A probe passes when it completes its measurement without a crash, a hang or a watchdog stop. Console parity stays report only during probes, as it does everywhere in this kit.
+
+The bisect rules match kit 4. The first probe restores the whole remaining candidate list. If that probe fails there is no culprit switch. If it passes, the search restores the first half rounded down, and a pass narrows the list to that half while a fail narrows it to the other half. The search repeats until one switch remains, and that switch is the culprit. Probes per search are bounded by the base two logarithm of the candidate count rounded up, plus one probe. The 35 forced switches in the profile configs therefore need at most 7 probes.
+
+When a culprit is found it joins the restored list for the rest of the run. The runner records switch name, pass name and reason, removes that switch from the applied env record, and reruns the failed pass. Rounds are bounded at 4 per pass, counting only crash search rounds. Compile retries run first and never consume a crash round, and the shared budget of 3 still applies. A culprit found on round 4 is recorded for later passes, but that pass has no rerun round left, so its crash stands. This matches the kit 4 loop.
+
+If the first probe still fails with every candidate restored, the search has no culprit. The runner then switches to own settings mode once. It records an entry for the console settings file, stops injecting the console settings.ini for the rest of the run, and reruns the pass. Later passes keep that mode. If a pass fails while own settings mode is already on, that crash is the result and the search does not run again. When settings injection was already off for the run there is nothing to switch, so no identical rerun happens and the crash stands.
+
+An out of memory stop ends probing at once. A main attempt stopped by the watchdog keeps the existing behaviour and never starts a search. A probe stopped by the watchdog makes the pass status OUT_OF_MEMORY and the run failure kind out_of_memory, with no further probes or retries. That result is delivered through the normal out of memory ZIP path.
+
+Records land in `fair.json`, `run_summary.json`, `crash_report.json` and `manifest.json`. The `restored` list holds one object per restore with `switch`, `pass` and `why` fields, and `ranOnOwnSettings` is a boolean. Each pass status also carries `probeCount` and `culprit` next to the existing `attempts` field. The attempts field counts normal attempts only, so probe counts stay visible on their own.
+
 ### Stale frame-time recordings
 
 An interrupted run can leave its PresentMon ETW session behind, and later captures then lose
