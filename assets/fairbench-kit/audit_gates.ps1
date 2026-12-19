@@ -404,12 +404,16 @@ $g3 = [ordered]@{
 
 # ==============================================================================
 # G4: Loops & Mesh (pass3_city DispatchMesh / ExecuteIndirect focus)
+# NOTE: the indirect drop counter only matches host lines formatted as
+# "dropped per frame: <n> indirect executions" (strict adjacency). The normal
+# host stats line "dropped per frame: 0 without a host pipeline (..), N indirect
+# executions" reports executions executed, NOT dropped, and must not trip G4.
 # ==============================================================================
 $g4LoopsStopped   = Get-IntMatches $combinedLog '(?:loops_stopped|loop_abort|loop_limit_hit)[=:\s]+(\d+)'
 $g4LoopLimitVal   = Get-IntMatches $combinedLog '(?:loop_limit|DEFAULT_LOOP_LIMIT)[=:\s]+(\d+)'
 $g4MeshYzIgnored  = Get-IntMatches $combinedLog 'mesh_yz_ignored[=:\s]+(\d+)'
 $g4IndirectDrop   = Get-IntMatches $combinedLog 'indirect_dropped[=:\s]+(\d+)'
-$g4IndirectFrameDrop = Get-DoubleMatches $combinedLog 'dropped per frame:[^\r\n]*?(\d+(?:\.\d+)?)\s+indirect executions'
+$g4IndirectFrameDrop = Get-DoubleMatches $combinedLog 'dropped per frame:\s*(\d+(?:\.\d+)?)\s+indirect executions'
 
 $p3Text = $passData['pass3_city'].logText
 $meshScopeText = if ($p3Text) { $p3Text } else { $combinedLog }
