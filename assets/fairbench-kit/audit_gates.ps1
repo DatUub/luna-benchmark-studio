@@ -158,13 +158,16 @@ $maxDropped    = if ($g1DroppedAll.Count) { ($g1DroppedAll | Measure-Object -Max
 $g1CounterHits = $g1NotReadyP0.Count + $g1DrawsNotRunP0List.Count + $g1DroppedP0.Count + $g1DroppedFrameP0.Count
 $g1Status = 'PASS'
 $g1Reasons = @()
-if ($maxNotReady -gt 0 -or $maxSinceStart -gt 0 -or $maxDrawsNR -gt 0 -or $maxDropFrame -gt 0 -or $maxDropped -gt 0 -or $g1SkipWarnings.Count -gt 0) {
+# Owner ruling 2026-12-19: NO strict zero-drop rule. A draw dropped because its
+# pipeline was still being made (dropped per frame / dropped counts) is
+# recorded as tolerated evidence, not a G1 failure. The strict skip/no-wait
+# counts and skip warnings still fail G1.
+if ($maxNotReady -gt 0 -or $maxSinceStart -gt 0 -or $maxDrawsNR -gt 0 -or $g1SkipWarnings.Count -gt 0) {
     $g1Status = 'FAIL'
     if ($maxNotReady -gt 0 -or $maxSinceStart -gt 0) { $g1Reasons += "not_ready_skips=$maxNotReady (since_start=$maxSinceStart)" }
     if ($maxDrawsNR -gt 0) { $g1Reasons += "draws_and_dispatches_not_run=$maxDrawsNR" }
-    if ($maxDropFrame -gt 0) { $g1Reasons += "dropped_per_frame_max=$maxDropFrame" }
-    if ($maxDropped -gt 0) { $g1Reasons += "dropped=$maxDropped" }
     if ($g1SkipWarnings.Count -gt 0) { $g1Reasons += "skip_warnings=$($g1SkipWarnings.Count)" }
+    if ($maxDropFrame -gt 0 -or $maxDropped -gt 0) { $g1Reasons += "drops tolerated (non-strict zero-drop): dropped_per_frame_max=$maxDropFrame dropped=$maxDropped" }
 } elseif (-not $p0Text -or $g1CounterHits -eq 0) {
     $g1Status = 'HOLD'
     $g1Reasons += 'no G1 counter receipt emitted in pass0_prologue'
@@ -172,7 +175,7 @@ if ($maxNotReady -gt 0 -or $maxSinceStart -gt 0 -or $maxDrawsNR -gt 0 -or $maxDr
     $g1Status = 'HOLD'
     $g1Reasons += 'cold pass0 (N being made > 0) window not observed'
 } else {
-    $g1Reasons += "cold pass0 being_made_max=$beingMadeMaxP0, not_ready_skips=0, draws_not_run=0, dropped=0, warnings=0"
+    $g1Reasons += "cold pass0 being_made_max=$beingMadeMaxP0, not_ready_skips=0, draws_not_run=0, warnings=0, dropped_per_frame_max=$maxDropFrame (tolerated, non-strict zero-drop), dropped=$maxDropped"
 }
 
 $g1 = [ordered]@{
@@ -180,6 +183,7 @@ $g1 = [ordered]@{
     detail                = ($g1Reasons -join '; ')
     coldPass0Window       = $p0ColdWindowObserved
     coldPass0BeingMadeMax = $beingMadeMaxP0
+    dropPolicy            = 'non-strict (drops tolerated per owner ruling 2026-12-19)'
     counts                = [ordered]@{
         not_ready_skips              = $maxNotReady
         since_start_max              = $maxSinceStart

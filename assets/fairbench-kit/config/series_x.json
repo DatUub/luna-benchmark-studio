@@ -404,10 +404,6 @@
             "what": "shader precision lowered"
         },
         {
-            "pattern": "dropped per frame: (0\\.[1-9]|[1-9][0-9.]*) without a host pipeline",
-            "what": "draws dropped while their pipeline is missing"
-        },
-        {
             "pattern": "stream loads refused [1-9][0-9]* for the title's budget",
             "what": "texture streaming held back by a budget"
         },
