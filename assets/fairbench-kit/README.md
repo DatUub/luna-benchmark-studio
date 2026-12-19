@@ -109,3 +109,10 @@ Cancelled runs print `FAIRBENCH_CANCELLED=<failed_runs path>`.
 powershell -NoProfile -ExecutionPolicy Bypass -File ".\audit_gates.ps1" `
   -RunDir ".\logs\<run_id>"
 ```
+
+After `audit_gates.ps1` writes `gate_receipt.json`, `run_fairbench.ps1` runs a
+warn-only schema v1 shape check against `schemas\gate_receipt.schema.json` at the
+repo root (when present) and prints `SCHEMA_OK` or yellow `SCHEMA_WARN` lines.
+Warnings never change the receipt, gate statuses, overall result, or exit code;
+legacy unversioned receipts (no `schema`/`schemaVersion` fields) warn once and
+continue. When the schema file is absent the check is skipped silently.

@@ -410,6 +410,90 @@ function Get-OptionalProperty($Obj, [string[]]$Names) {
     return $null
 }
 
+function Test-GateReceiptShape($ReceiptObj, $SchemaPath) {
+    # Warn-only minimum v1 contract check for gate_receipt.json. Returns a
+    # list of violation strings (empty when valid, or when the schema file
+    # is absent so the check is skipped silently). Callers must wrap the
+    # call in try/catch so a validator bug can never fail a run.
+    $violations = New-Object System.Collections.Generic.List[string]
+    if (-not $SchemaPath -or -not (Test-Path -LiteralPath $SchemaPath)) { return $violations }
+    $expectedSchema = 'activity/gate-receipt'
+    $expectedVersion = 1
+    try {
+        $schemaJson = Get-Content -LiteralPath $SchemaPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if ($schemaJson -and $schemaJson.properties -and $schemaJson.properties.schema -and $null -ne $schemaJson.properties.schema.const) {
+            $expectedSchema = [string]$schemaJson.properties.schema.const
+        }
+        if ($schemaJson -and $schemaJson.properties -and $schemaJson.properties.schemaVersion -and $null -ne $schemaJson.properties.schemaVersion.const) {
+            $expectedVersion = $schemaJson.properties.schemaVersion.const
+        }
+    } catch { }
+    if ($null -eq $ReceiptObj) {
+        $violations.Add('receipt is null')
+        return $violations
+    }
+    $schemaProp = $ReceiptObj.PSObject.Properties['schema']
+    $versionProp = $ReceiptObj.PSObject.Properties['schemaVersion']
+    if (-not $schemaProp -and -not $versionProp) {
+        $violations.Add('legacy unversioned receipt (no schema fields)')
+        return $violations
+    }
+    if (-not $schemaProp) {
+        $violations.Add('schema missing')
+    } elseif ([string]$schemaProp.Value -ne $expectedSchema) {
+        $violations.Add("schema is '$($schemaProp.Value)', expected '$expectedSchema'")
+    }
+    if (-not $versionProp) {
+        $violations.Add('schemaVersion missing')
+    } else {
+        $versionOk = $false
+        try { $versionOk = (-not ($versionProp.Value -is [string])) -and ([double]$versionProp.Value -eq [double]$expectedVersion) } catch { $versionOk = $false }
+        if (-not $versionOk) { $violations.Add("schemaVersion is '$($versionProp.Value)', expected $expectedVersion") }
+    }
+    $gatesProp = $ReceiptObj.PSObject.Properties['gates']
+    if (-not $gatesProp -or $null -eq $gatesProp.Value) {
+        $violations.Add('gates missing')
+    } else {
+        foreach ($gateName in @('G1', 'G2', 'G3', 'G4', 'Item5')) {
+            $gateProp = $gatesProp.Value.PSObject.Properties[$gateName]
+            if (-not $gateProp -or $null -eq $gateProp.Value) {
+                $violations.Add("gates.$gateName missing")
+            } else {
+                $statusProp = $gateProp.Value.PSObject.Properties['status']
+                if (-not $statusProp) {
+                    $violations.Add("gates.$gateName.status missing")
+                } elseif (-not ($statusProp.Value -is [string]) -or [string]::IsNullOrEmpty([string]$statusProp.Value)) {
+                    $violations.Add("gates.$gateName.status is not a non-empty string")
+                }
+            }
+        }
+    }
+    $parityProp = $ReceiptObj.PSObject.Properties['parity']
+    if (-not $parityProp -or $null -eq $parityProp.Value) {
+        $violations.Add('parity missing')
+    } else {
+        $parityStatusProp = $parityProp.Value.PSObject.Properties['status']
+        if (-not $parityStatusProp) {
+            $violations.Add('parity.status missing')
+        } elseif ([string]$parityStatusProp.Value -notin @('PASS', 'HOLD', 'FAIL')) {
+            $violations.Add("parity.status is '$($parityStatusProp.Value)', expected PASS/HOLD/FAIL")
+        }
+        $parityDetailProp = $parityProp.Value.PSObject.Properties['detail']
+        if (-not $parityDetailProp) {
+            $violations.Add('parity.detail missing')
+        } elseif (-not ($parityDetailProp.Value -is [string])) {
+            $violations.Add('parity.detail is not a string')
+        }
+    }
+    $overallProp = $ReceiptObj.PSObject.Properties['overall']
+    if (-not $overallProp) {
+        $violations.Add('overall missing')
+    } elseif ([string]$overallProp.Value -notin @('PASS', 'HOLD', 'REJECT')) {
+        $violations.Add("overall is '$($overallProp.Value)', expected PASS/HOLD/REJECT")
+    }
+    return $violations
+}
+
 function Get-DetectedPrefixes([string]$exeFull, [string]$fam, $buildInfoHint = $null) {
     $out = New-Object System.Collections.Generic.List[string]
     if ($buildInfoHint) {
@@ -2241,6 +2325,26 @@ finally {
             }
         } catch {
             Write-Host "WARNING: could not finalize gate_receipt parity details: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+    # 5a. Warn-only gate_receipt.json schema v1 shape validation. This never
+    # alters the receipt, overall, gates, or exit code; a validator error
+    # prints a warning only. Skipped silently when the schema file is absent
+    # (for example a standalone kit copy outside the workbench repo).
+    if (Test-Path -LiteralPath $gateReceiptPath) {
+        try {
+            $gateReceiptSchemaPath = Join-Path (Split-Path -Parent (Split-Path -Parent $KitRoot)) 'schemas\gate_receipt.schema.json'
+            if (Test-Path -LiteralPath $gateReceiptSchemaPath) {
+                $receiptForSchema = Get-Content -LiteralPath $gateReceiptPath -Raw | ConvertFrom-Json
+                $schemaViolations = @(Test-GateReceiptShape $receiptForSchema $gateReceiptSchemaPath)
+                if ($schemaViolations.Count -gt 0) {
+                    Write-Host ("SCHEMA_WARN: gate_receipt.json v1 validation: {0}" -f ($schemaViolations -join '; ')) -ForegroundColor Yellow
+                } else {
+                    Write-Host 'SCHEMA_OK: gate_receipt.json v1 shape valid' -ForegroundColor DarkGray
+                }
+            }
+        } catch {
+            Write-Host "SCHEMA_WARN: gate_receipt.json v1 validation skipped (validator error): $($_.Exception.Message)" -ForegroundColor Yellow
         }
     }
     $runSummary['gateOverall'] = $gateOverall
