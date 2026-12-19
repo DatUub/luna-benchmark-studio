@@ -1080,42 +1080,32 @@ function Hash-DirectoryTree([string]$dirPath) {
 }
 
 function Clear-ColdCaches([string]$exeStem, [string]$workCacheDir) {
-    $local = [Environment]::GetFolderPath('LocalApplicationData')
-    $targets = New-Object System.Collections.Generic.List[string]
-    $targets.Add((Join-Path $local 'D3DSCache'))
-    $targets.Add((Join-Path $local 'NVIDIA\DXCache'))
-    $targets.Add((Join-Path $local 'AMD\DxCache'))
-    if ($workCacheDir) { $targets.Add($workCacheDir) }
-
-    foreach ($fork in @('larp', 'victory', 'vic', 'victyx', 'oreo', 'mothercore', 'aura', 'xcl', 'dxvk', 'darner', $exeStem)) {
-        if (-not $fork) { continue }
-        $fDir = Join-Path $local $fork
-        if (Test-Path -LiteralPath $fDir) {
-            foreach ($c in (Get-ChildItem -LiteralPath $fDir -Filter '*cache*' -Force -ErrorAction SilentlyContinue)) {
-                $targets.Add($c.FullName)
+    # Owner ruling 2026-12-19: clear ONLY the bench's own working cache directory
+    # (cache\<build>_<profile> or -CacheDir). Never touch the system or vendor
+    # shader caches (%LOCALAPPDATA%\D3DSCache, NVIDIA\DXCache, AMD\DxCache) or
+    # other games' and other forks' cache folders; testers run this on their
+    # own machines. -exeStem is kept for call-site/signature compatibility.
+    $cleared = @()
+    $skipped = 0
+    $removed = 0
+    if ($workCacheDir -and (Test-Path -LiteralPath $workCacheDir)) {
+        foreach ($item in @(Get-ChildItem -LiteralPath $workCacheDir -Force -ErrorAction SilentlyContinue)) {
+            try {
+                if ($item.Attributes -band [IO.FileAttributes]::ReadOnly) { $item.IsReadOnly = $false }
+                Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction Stop
+                $removed++
+            } catch {
+                $skipped++
             }
         }
+        $cleared += $workCacheDir
     }
-
-    $cleared = @(); $skipped = @()
-    foreach ($t in ($targets | Select-Object -Unique)) {
-        if (-not (Test-Path -LiteralPath $t)) { continue }
-        try {
-            Get-ChildItem -LiteralPath $t -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
-                try {
-                    if ($_.Attributes -band [IO.FileAttributes]::ReadOnly) { $_.IsReadOnly = $false }
-                    Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
-                } catch { $skipped += $_.FullName }
-            }
-            if ($t -notlike '*\NVIDIA\DXCache' -and $t -notlike '*\D3DSCache' -and $t -notlike '*\AMD\DxCache') {
-                Remove-Item -LiteralPath $t -Recurse -Force -ErrorAction SilentlyContinue
-            }
-            $cleared += $t
-        } catch {
-            $skipped += $t
-        }
+    return [ordered]@{
+        clearedPaths       = @($cleared)
+        skippedLockedCount = $skipped
+        removedEntries     = $removed
+        scope              = 'build working cache only'
     }
-    return [ordered]@{ clearedPaths = $cleared; skippedLockedCount = $skipped.Count }
 }
 
 function Enable-PassSettingsStorageWrite([string]$stageDataDir) {
@@ -1544,7 +1534,7 @@ try {
                         $cacheCleanReport['skipped'] = $true
                     }
                 } else {
-                    Write-Host "  [Pass 0] Clearing shader/D3D caches for cold G1 check..."
+                    Write-Host "  [Pass 0] Clearing this build's working cache dir for cold G1 check (no system or other-game caches)..."
                     $cacheCleanReport = Clear-ColdCaches $exeStem $workCacheDir
                 }
             } else {
@@ -2253,6 +2243,11 @@ finally {
     }
     if ($overallStatus -ne 'COMPLETED' -and -not $failureKind) { $failureKind = 'CANCELLED' }
     $isPublishable = ($overallStatus -eq 'COMPLETED' -and $allFourCompleted)
+    # Owner ruling 2026-12-19: a crash is a result. A CRASHED run (one of the
+    # reasons a pass aborts) still becomes a normal result ZIP through the same
+    # atomic delivery path (out, zips, temp latest, optional StudioZipDir, .ready).
+    $isCrashResult = ($failureKind -eq 'CRASHED')
+    $deliverResultZip = ($isPublishable -or $isCrashResult)
 
     # 2. Windows Event Log TDR & Crash Forensics
     $querySince = $runStartedUtc.AddSeconds(-10).ToLocalTime()
@@ -2428,8 +2423,9 @@ finally {
 
     # 6. Delivery decision:
     #    COMPLETED (all 4 passes clean + consoleValuesHeld=true) -> atomic zip.tmp -> zip in out/ + mirrors + .ready.
-    #    CANCELLED / broken run -> archive logs & forensics to failed_runs\<run_id>\, NO zip/.ready in Luna watch dirs.
-    if ($isPublishable) {
+    #    CRASHED run (owner ruling 2026-12-19: a crash is a result) -> the same normal result ZIP delivery.
+    #    Other CANCELLED / broken runs -> archive logs & forensics to failed_runs\<run_id>\, NO zip/.ready in Luna watch dirs.
+    if ($deliverResultZip) {
         New-Item -ItemType Directory -Force -Path $outDir, $zipsDir, $tempLatestDir | Out-Null
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $stageZipDir = Join-Path $env:TEMP "fairbench_stage_$runId"
@@ -2480,11 +2476,16 @@ finally {
                 sha256        = $zipSha
                 sizeBytes     = $zipLen
                 overallStatus = $overallStatus
+                failureKind   = $failureKind
+                crashedResult = [bool]$isCrashResult
                 readyUtc      = ([DateTime]::UtcNow.ToString('o'))
             }
             Write-AtomicJson $readyObj (Join-Path $outDir "$runId.ready") 4
 
             Write-Host "Archive ready ($zipLen bytes, SHA256 $zipSha)" -ForegroundColor Green
+            if ($isCrashResult -and -not $isPublishable) {
+                Write-Host "Crash result delivered as a normal result ZIP (failureKind=CRASHED, stoppedAtPass=$stoppedAtPass)." -ForegroundColor Yellow
+            }
             Write-Output "FAIRBENCH_ZIP=$finalOutZip"
         }
     } else {
