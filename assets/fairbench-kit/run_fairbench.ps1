@@ -1632,6 +1632,19 @@ try {
             if ($activeLogPump.HasExited) {
                 $ec = $activeLogPump.ExitCode
                 $ecHex = ('0x{0:X8}' -f ($ec -band 0xFFFFFFFF))
+                if ($ec -eq 0 -and $worldReachedAt -and (($nowUtc - $worldReachedAt).TotalSeconds -ge $PassDurationSec)) {
+                    # Clean title exit at/after the measurement boundary: the
+                    # measurement window is complete, so this is not a crash.
+                    # (Observed pass3: title logs window-closed/suspends and
+                    # exits 0 right as the in-world duration elapses.)
+                    $inWorldDoneSec = ($nowUtc - $worldReachedAt).TotalSeconds
+                    Write-Host ("  Pass $passIdx ($passName) measurement completed ({0:N1}s in world; title exited cleanly at boundary)" -f $inWorldDoneSec) -ForegroundColor Green
+                    $passCompletedMeasurement = $true
+                    $completedElapsedSec = $elapsedSec
+                    $passResults[$passName].exitCode = $ec
+                    $passResults[$passName].exitCodeHex = $ecHex
+                    break
+                }
                 $msg = "Process exited unexpectedly during $passName with code $ec ($ecHex) after $([math]::Round($elapsedSec,1))s"
                 Write-Host "  CRASHED: $msg" -ForegroundColor Red
                 $passResults[$passName].status = 'CRASHED'
