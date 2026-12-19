@@ -1292,6 +1292,25 @@ $cfg = Get-Content -LiteralPath $cfgFile -Raw | ConvertFrom-Json
 $buildInfoHint = $null
 if (-not $BuildName) { $BuildName = $exeStem }
 $buildInfoHint = Get-SiblingBuildInfo $ExePath $BuildName
+# Per-family build-info manifest: parity expectation overrides (owner 2026-12-19,
+# e.g. clancy reports gamma on a different scale than series-s expects) and
+# recorded manifest facts (pipeline hold mode, cold-load budget). Missing manifest
+# leaves the profile config untouched.
+$manifestHint = $null
+if ($buildInfoHint) {
+    $parityOverrides = Get-OptionalProperty $buildInfoHint @('parityExpectOverrides', 'parity_expect_overrides')
+    if ($parityOverrides) {
+        foreach ($pr in $parityOverrides.PSObject.Properties) {
+            $cfg.expect | Add-Member -NotePropertyName $pr.Name -NotePropertyValue ([string]$pr.Value) -Force
+        }
+    }
+    $manifestHint = [ordered]@{
+        source                = 'build-info sibling manifest'
+        pipelineHold          = [string](Get-OptionalProperty $buildInfoHint @('pipelineHold', 'pipeline_hold'))
+        coldLoadBudgetSec     = Get-OptionalProperty $buildInfoHint @('coldLoadBudgetSec', 'cold_load_budget_sec')
+        parityExpectOverrides = $parityOverrides
+    }
+}
 $detectedFamily = if ($Family -ne 'auto') { $Family } else { Get-DetectedFamily $ExePath $buildInfoHint }
 $detectedPrefixes = @()
 if ($Prefixes -and @($Prefixes).Count -gt 0) { $detectedPrefixes = @(Normalize-PrefixList $Prefixes) }
@@ -1421,6 +1440,7 @@ $manifest = [ordered]@{
     adminOrPlu      = $hasEtwRights
     nvidiaHeapState = $nvHeapState
     saves           = $saveHashes
+    familyManifest  = $manifestHint
 }
 Write-AtomicJson $manifest (Join-Path $runDir 'manifest.json') 6
 
