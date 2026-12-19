@@ -121,6 +121,7 @@ Imported runs land in the dashboard as:
 - **G1–G4 + Item 5 Gate Receipt** — Pipelines, RT Geometry, Present Sync,
   Loops/Mesh, and FG (frame generation) checks that decide whether a
   result is trustworthy.
+- Gate receipts are consumed as `activity/gate-receipt` schema v1 (`schemaVersion: 1`, per-gate `manualReviewRequired`) when present, with graceful fallback to legacy unversioned receipts.
 - **Live Telemetry Engine** — during a run, `run:log` / `run:telemetry`
   events stream into the UI, and the **State Auto-Refresh & Live Telemetry
   Loop** feeds state changes back into the UI so Benchmarks, Queue,

@@ -306,18 +306,33 @@
   }
 
   const MANUAL_GATE_NOTE = "Static code-audit gates are verified manually; missing runtime counters do not fail a build.";
-  function gateIsManual(key, status) {
+  // Gate values arrive as status strings (integrity strip, legacy receipts)
+  // or as gate objects {status, detail, manualReviewRequired} (schema v1
+  // gates/dots). Helpers accept either shape so String(object) never leaks.
+  function gateStatusText(gate) {
+    if (gate && typeof gate === "object") return gate.status ?? "-";
+    return gate ?? "-";
+  }
+  function gateManualFlag(gate) {
+    if (gate && typeof gate === "object" && gate.manualReviewRequired !== undefined && gate.manualReviewRequired !== null) {
+      return gate.manualReviewRequired === true;
+    }
+    return undefined;
+  }
+  function gateIsManual(key, gate) {
+    const flag = gateManualFlag(gate);
+    if (flag !== undefined) return flag;
     const k = String(key ?? "").replace(/\s+/g, "").toUpperCase();
-    const s = String(status ?? "").toUpperCase();
+    const s = String(gateStatusText(gate) ?? "").toUpperCase();
     return s === "HOLD" && (k === "G2" || k === "G4" || k === "ITEM5");
   }
-  function displayGateStatus(key, status) {
-    return gateIsManual(key, status) ? "MANUAL" : String(status ?? "-").toUpperCase();
+  function displayGateStatus(key, gate) {
+    return gateIsManual(key, gate) ? "MANUAL" : String(gateStatusText(gate) ?? "-").toUpperCase();
   }
-  function gateTooltip(key, rawStatus) {
-    if (gateIsManual(key, rawStatus)) return MANUAL_GATE_NOTE;
+  function gateTooltip(key, gate) {
+    if (gateIsManual(key, gate)) return MANUAL_GATE_NOTE;
     const k = String(key ?? "").replace(/\s+/g, "").toUpperCase();
-    if (k === "G3" && String(rawStatus ?? "").toUpperCase() === "HOLD") {
+    if (k === "G3" && String(gateStatusText(gate) ?? "").toUpperCase() === "HOLD") {
       return "PresentMon/ETW frames were skipped or unavailable; Present Sync is flagged HOLD.";
     }
     return "";
@@ -486,10 +501,10 @@
     const gates = results.gates || {};
     const gateKeys = ["G1", "G2", "G3", "G4", "Item5"];
     const gateDots = gateKeys.map((g) => {
-      const raw = gates[g] || "-";
-      const status = displayGateStatus(g, raw);
+      const gate = gates[g] || "-";
+      const status = displayGateStatus(g, gate);
       const cls = status === "PASS" ? "pass" : status === "MANUAL" ? "manual" : status === "HOLD" ? "hold" : status === "FAIL" ? "fail" : "idle";
-      const tip = gateTooltip(g, raw);
+      const tip = gateTooltip(g, gate);
       return `<span class="gate-dot-wrap"${tip ? ` title="${esc(tip)}"` : ""}><i class="gate-dot ${cls}"></i>${esc(g)}</span>`;
     }).join("");
     const consoleText = liveLogLines.length ? liveLogLines.join("\n") : "Runner output will stream here.";
@@ -1337,12 +1352,12 @@
     const defs = [
       ["G1", "Pipelines"], ["G2", "RT Geometry"], ["G3", "Present Sync"], ["G4", "Loops & Mesh"], ["Item5", "Item 5 - FG Counters"],
     ];
-    const anyManualGate = defs.some(([key]) => gateIsManual(key, (gates[key] || {}).status || "-"));
+    const anyManualGate = defs.some(([key]) => gateIsManual(key, gates[key] ?? "-"));
     const gateCards = defs.map(([key, caption]) => {
       const gate = gates[key] || {};
-      const rawStatus = gate.status || "-";
-      const status = displayGateStatus(key, rawStatus);
-      const tip = gateTooltip(key, rawStatus);
+      const rawStatus = gateStatusText(gates[key] ?? "-");
+      const status = displayGateStatus(key, gates[key] ?? "-");
+      const tip = gateTooltip(key, gates[key] ?? "-");
       return `<div class="gate-card ${badgeClass(status)}"${tip ? ` title="${esc(tip)}"` : ""}>
         <div class="gate-status"${tip ? ` title="${esc(tip)}"` : ""}>${esc(status)}</div>
         <div class="gate-caption">${esc(caption)}</div>

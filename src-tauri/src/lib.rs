@@ -1,5 +1,6 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs;
@@ -1180,6 +1181,101 @@ fn result_run_id(path: &Path) -> String {
     digest[..16].to_string()
 }
 
+/// Gate-receipt schema v1 (`activity/gate-receipt`): typed reader side.
+/// Legacy unversioned receipts and unknown schemaVersions (>1) fall back to
+/// the untyped `Value` pass-through so existing receipts keep working.
+const GATE_RECEIPT_SCHEMA: &str = "activity/gate-receipt";
+const GATE_RECEIPT_SCHEMA_VERSION: u64 = 1;
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+struct GateReceiptEntryV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+    #[serde(rename = "manualReviewRequired", default, skip_serializing_if = "Option::is_none")]
+    manual_review_required: Option<bool>,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+struct GateReceiptGatesV1 {
+    #[serde(rename = "G1", default, skip_serializing_if = "Option::is_none")]
+    g1: Option<GateReceiptEntryV1>,
+    #[serde(rename = "G2", default, skip_serializing_if = "Option::is_none")]
+    g2: Option<GateReceiptEntryV1>,
+    #[serde(rename = "G3", default, skip_serializing_if = "Option::is_none")]
+    g3: Option<GateReceiptEntryV1>,
+    #[serde(rename = "G4", default, skip_serializing_if = "Option::is_none")]
+    g4: Option<GateReceiptEntryV1>,
+    #[serde(rename = "Item5", default, skip_serializing_if = "Option::is_none")]
+    item5: Option<GateReceiptEntryV1>,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+struct GateReceiptV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    schema: Option<String>,
+    #[serde(rename = "schemaVersion", default, skip_serializing_if = "Option::is_none")]
+    schema_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    overall: Option<String>,
+    #[serde(rename = "runStatus", default, skip_serializing_if = "Option::is_none")]
+    run_status: Option<String>,
+    #[serde(rename = "generatedUtc", default, skip_serializing_if = "Option::is_none")]
+    generated_utc: Option<String>,
+    #[serde(rename = "runDir", default, skip_serializing_if = "Option::is_none")]
+    run_dir: Option<String>,
+    // Parity is passed through untouched: v1 emits {status, detail}, but the
+    // reader keeps whatever shape the producer sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parity: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gates: Option<GateReceiptGatesV1>,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum GateReceiptDecode {
+    V1(GateReceiptV1),
+    Legacy(Value),
+}
+
+fn gate_receipt_schema_version(value: &Value) -> Option<u64> {
+    value.get("schemaVersion").and_then(|v| {
+        v.as_u64().or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
+    })
+}
+
+fn decode_gate_receipt(value: &Value) -> GateReceiptDecode {
+    // Typed decode only for schemaVersion 1. A present-but-different schema
+    // string also falls back (the raw Value still flows through unchanged).
+    let schema_ok = match value.get("schema").and_then(|v| v.as_str()) {
+        None => true,
+        Some(schema) => schema == GATE_RECEIPT_SCHEMA,
+    };
+    if schema_ok && gate_receipt_schema_version(value) == Some(GATE_RECEIPT_SCHEMA_VERSION) {
+        if let Ok(decoded) = serde_json::from_value::<GateReceiptV1>(value.clone()) {
+            return GateReceiptDecode::V1(decoded);
+        }
+    }
+    GateReceiptDecode::Legacy(value.clone())
+}
+
+/// Normalize a gate receipt for downstream `Value` readers: v1 receipts are
+/// re-emitted from the typed struct (unknown fields preserved via flatten),
+/// absent/unknown versions pass through exactly as received.
+fn normalize_gate_receipt(value: Value) -> Value {
+    match decode_gate_receipt(&value) {
+        GateReceiptDecode::V1(decoded) => serde_json::to_value(&decoded).unwrap_or(value),
+        GateReceiptDecode::Legacy(legacy) => legacy,
+    }
+}
+
 /// JSON read from one imported result ZIP (FairBench or Standard Kit). Missing files stay Null.
 #[derive(Default)]
 struct ResultZip {
@@ -1222,7 +1318,7 @@ fn read_result_zip(path: &Path) -> Option<ResultZip> {
         let Ok(val) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else { continue; };
         match base {
             "results_screen.json" => data.screen = val,
-            "gate_receipt.json" => data.gate = val,
+            "gate_receipt.json" => data.gate = normalize_gate_receipt(val),
             "fair.json" => data.fair = val,
             "openworld.json" => { data.pass_name = "openworld".into(); data.summary = val.clone(); data.openworld = val; }
             "prologue.json" => { data.pass_name = "prologue".into(); data.summary = val.clone(); data.prologue = val; }
@@ -2190,8 +2286,9 @@ fn latest_live_gate(project: &Value) -> Value {
             let dir = entry.path();
             if !dir.is_dir() { continue; }
             let receipt_path = dir.join("gate_receipt.json");
-            let Some(receipt) = fs::read_to_string(&receipt_path).ok()
+            let Some(raw_receipt) = fs::read_to_string(&receipt_path).ok()
                 .and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).ok()) else { continue; };
+            let receipt = normalize_gate_receipt(raw_receipt);
             let mtime = fs::metadata(&receipt_path).and_then(|m| m.modified())
                 .or_else(|_| dir.metadata().and_then(|m| m.modified()))
                 .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -2203,7 +2300,7 @@ fn latest_live_gate(project: &Value) -> Value {
             let run_status = receipt.get("runStatus").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let overall = receipt.get("overall").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let path_str = receipt_path.to_string_lossy().to_string();
-            let candidate = json!({
+            let mut candidate = json!({
                 "label": run_dir,
                 "runDir": receipt.get("runDir").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| path_str.clone()),
                 "path": path_str,
@@ -2215,6 +2312,12 @@ fn latest_live_gate(project: &Value) -> Value {
                 "consoleValuesHeld": held,
                 "parity": receipt.get("parity").cloned().unwrap_or(Value::Null),
             });
+            if let Some(schema) = receipt.get("schema").cloned() {
+                candidate["schema"] = schema;
+            }
+            if let Some(version) = receipt.get("schemaVersion").cloned() {
+                candidate["schemaVersion"] = version;
+            }
             if best.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
                 best = Some((mtime, candidate));
             }
@@ -5233,5 +5336,97 @@ exit 0
         let bytes = fs::read(&cli).expect("bundled activity-workbench-cli.exe must exist");
         assert!(bytes.len() > 1_000_000, "bundled scrub CLI looks truncated");
         assert_eq!(&bytes[..2], b"MZ", "bundled scrub CLI must be a Windows executable");
+    }
+
+    #[test]
+    fn gate_receipt_v1_fixture_parses_statuses_and_flags() {
+        let fixture = r#"{
+            "schema": "activity/gate-receipt",
+            "schemaVersion": 1,
+            "overall": "HOLD",
+            "runStatus": "COMPLETED",
+            "generatedUtc": "2026-12-19T00:00:00Z",
+            "runDir": "run1",
+            "parity": {"status": "PASS", "detail": "ok"},
+            "gates": {
+                "G1": {"status": "PASS", "detail": "pipelines ok", "manualReviewRequired": false},
+                "G2": {"status": "HOLD", "detail": "static audit", "manualReviewRequired": true},
+                "G3": {"status": "PASS", "detail": "present", "manualReviewRequired": false},
+                "G4": {"status": "HOLD", "detail": "loops", "manualReviewRequired": true},
+                "Item5": {"status": "FAIL", "detail": "fg counters", "manualReviewRequired": false}
+            }
+        }"#;
+        let value: Value = serde_json::from_str(fixture).unwrap();
+        let decoded = decode_gate_receipt(&value);
+        let GateReceiptDecode::V1(receipt) = &decoded else {
+            panic!("schemaVersion 1 must take the typed path, got {:?}", decoded);
+        };
+        assert_eq!(receipt.schema.as_deref(), Some(GATE_RECEIPT_SCHEMA));
+        assert_eq!(receipt.schema_version, Some(GATE_RECEIPT_SCHEMA_VERSION));
+        assert_eq!(receipt.overall.as_deref(), Some("HOLD"));
+        assert_eq!(receipt.run_status.as_deref(), Some("COMPLETED"));
+        assert_eq!(receipt.parity.as_ref().and_then(|p| p.get("status")).and_then(|v| v.as_str()), Some("PASS"));
+        let gates = receipt.gates.as_ref().expect("v1 gates");
+        let g1 = gates.g1.as_ref().expect("G1");
+        assert_eq!(g1.status.as_deref(), Some("PASS"));
+        assert_eq!(g1.manual_review_required, Some(false));
+        let g2 = gates.g2.as_ref().expect("G2");
+        assert_eq!(g2.status.as_deref(), Some("HOLD"));
+        assert_eq!(g2.manual_review_required, Some(true));
+        assert_eq!(gates.g3.as_ref().and_then(|g| g.manual_review_required), Some(false));
+        let g4 = gates.g4.as_ref().expect("G4");
+        assert_eq!(g4.status.as_deref(), Some("HOLD"));
+        assert_eq!(g4.manual_review_required, Some(true));
+        let item5 = gates.item5.as_ref().expect("Item5");
+        assert_eq!(item5.status.as_deref(), Some("FAIL"));
+        assert_eq!(item5.manual_review_required, Some(false));
+
+        let normalized = normalize_gate_receipt(value);
+        assert_eq!(normalized.get("schemaVersion").and_then(|v| v.as_u64()), Some(1));
+        assert_eq!(normalized.pointer("/gates/G2/manualReviewRequired").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(normalized.pointer("/gates/G4/manualReviewRequired").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(normalized.pointer("/gates/Item5/status").and_then(|v| v.as_str()), Some("FAIL"));
+        assert_eq!(normalized.pointer("/parity/status").and_then(|v| v.as_str()), Some("PASS"));
+    }
+
+    #[test]
+    fn gate_receipt_legacy_without_version_falls_back() {
+        let fixture = r#"{
+            "overall": "PASS",
+            "runStatus": "COMPLETED",
+            "gates": {
+                "G1": {"status": "PASS", "detail": "old receipt"},
+                "G2": {"status": "HOLD", "detail": "static audit"}
+            }
+        }"#;
+        let value: Value = serde_json::from_str(fixture).unwrap();
+        let decoded = decode_gate_receipt(&value);
+        assert_eq!(decoded, GateReceiptDecode::Legacy(value.clone()));
+        let normalized = normalize_gate_receipt(value.clone());
+        assert_eq!(normalized, value, "legacy receipt must pass through unchanged");
+        assert!(normalized.get("schemaVersion").is_none());
+        assert_eq!(normalized.pointer("/gates/G2/status").and_then(|v| v.as_str()), Some("HOLD"));
+        assert!(normalized.pointer("/gates/G2/manualReviewRequired").is_none());
+    }
+
+    #[test]
+    fn gate_receipt_unknown_version_99_falls_back_without_error() {
+        let fixture = r#"{
+            "schema": "activity/gate-receipt",
+            "schemaVersion": 99,
+            "overall": "HOLD",
+            "runStatus": "COMPLETED",
+            "parity": {"status": "WARN", "detail": "future parity"},
+            "gates": {
+                "G2": {"status": "HOLD", "detail": "static audit", "manualReviewRequired": true}
+            }
+        }"#;
+        let value: Value = serde_json::from_str(fixture).unwrap();
+        let decoded = decode_gate_receipt(&value);
+        assert_eq!(decoded, GateReceiptDecode::Legacy(value.clone()), "unknown versions must not take the typed path");
+        let normalized = normalize_gate_receipt(value.clone());
+        assert_eq!(normalized, value, "unknown-version receipt must pass through unchanged and without error");
+        assert_eq!(normalized.get("schemaVersion").and_then(|v| v.as_u64()), Some(99));
+        assert_eq!(normalized.pointer("/gates/G2/manualReviewRequired").and_then(|v| v.as_bool()), Some(true));
     }
 }
