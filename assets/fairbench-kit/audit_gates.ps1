@@ -285,22 +285,34 @@ if ($g2UpdNoSrc.Count -gt 0 -and $g2CopyNoSrc.Count -gt 0 -and $g2RtDispDrop.Cou
         refused_bad                    = $g2RefusedBad
         rtMemoryMaxMb                  = $rtMemMaxMb
         equivalenceAllZero             = [bool]($maxUpdNoSrc -eq 0 -and $maxCopyNoSrc -eq 0 -and $maxRtDispDrop -eq 0 -and $maxFailAlloc -eq 0 -and $maxInstMiss -eq 0 -and $g2RefusedBad -eq 0)
-        note                           = 'Evidence only: mothercore RT equivalents recorded; G2 status remains HOLD pending owner schema decision'
+        note                           = 'mothercore RT equivalents recorded; owner-approved equivalence rule (2026-12-19): allZero + live RT memory > 0 => G2 PASS'
     }
 }
+
+# Owner-approved equivalence PASS rule (2026-12-19, Option A): a host schema
+# listed in $g2AcceptedEquiv may satisfy G2 via equivalence evidence when no
+# violations exist, equivalenceAllZero is true, and live RT memory > 0 MiB.
+# Hosts emitting neither fairness counters nor an accepted equivalence schema
+# still read HOLD.
+$g2AcceptedEquiv = @('mothercore-rt-v1')
+$g2EquivPass = ($null -ne $g2Equiv) -and ($g2Equiv.schema -in $g2AcceptedEquiv) -and [bool]$g2Equiv.equivalenceAllZero -and ($rtMemMaxMb -gt 0)
 
 $g2Status = 'PASS'
 $g2Detail = ''
 if ($g2Violations.Count -gt 0) {
     $g2Status = 'FAIL'
     $g2Detail = $g2Violations -join '; '
+} elseif ($g2EquivPass) {
+    $g2Status = 'PASS'
+    $g2MissingTxt = if ($g2MissingCounters.Count -gt 0) { "missing fairness counters: $($g2MissingCounters -join ', ')" } else { 'all fairness counters present' }
+    $g2Detail = "equivalence PASS (owner-approved rule 2026-12-19): schema=$($g2Equiv.schema) equivalenceAllZero=true, refused=0, instance_misses=0, dispatches_dropped_not_ready=0, title_failed_allocations=0, max_rt_mem=${rtMemMaxMb} MiB ($rtMemScopeName), rt_10s_lines=$rtLinesAll; $g2MissingTxt"
 } elseif ($rtLinesAll -eq 0) {
     $g2Status = 'HOLD'
     $g2Detail = 'no RT 10s telemetry lines emitted'
 } elseif ($g2MissingCounters.Count -gt 0) {
     $g2Status = 'HOLD'
     $g2Detail = "missing required RT counters: $($g2MissingCounters -join ', ')"
-    if ($g2Equiv) { $g2Detail += "; mothercore-rt-v1 equivalence evidence recorded (allZero=$($g2Equiv.equivalenceAllZero)) - status remains HOLD pending owner schema decision" }
+    if ($g2Equiv) { $g2Detail += "; equivalence evidence schema=$($g2Equiv.schema) allZero=$($g2Equiv.equivalenceAllZero) rtMem=${rtMemMaxMb} MiB - not PASS (requires allZero=true and RT memory > 0)" }
 } elseif ($rtMemMaxMb -le 0) {
     $g2Status = 'HOLD'
     $g2Detail = "live RT memory <= 0 MiB in $rtMemScopeName (rt_10s_lines=$rtLinesAll)"
@@ -508,9 +520,14 @@ if ($fgEnabledDetected) {
             $item5Detail = "fg_enabled=false; (sdk_presented_frames-1)=$($sdkPresented - 1) diverges from PresentMon=$pmPresentedTotal (delta=$item5Delta, allowed +-1)"
         }
     }
+} elseif ($fairJson -and $fairJson.PSObject.Properties['frameGeneration'] -and $fairJson.frameGeneration -eq $false) {
+    # Owner-approved evidence PASS rule (2026-12-19, Option A): fg off confirmed
+    # by env/log markers (fgEnabledDetected false) + fair.json frameGeneration=false.
+    $item5Status = 'PASS'
+    $item5Detail = 'fg_enabled=false confirmed (no FG/POST_REARM_GRACE markers; fair.json frameGeneration=false); sdk_presented_frames not emitted by this host - PASS by owner-approved evidence rule (2026-12-19)'
 } else {
     $item5Status = 'HOLD'
-    $item5Detail = 'fg_enabled=false, but sdk_presented_frames counter was not emitted; cannot verify Item 5'
+    $item5Detail = 'fg_enabled=false by markers, but sdk_presented_frames counter was not emitted and fair.json frameGeneration=false confirmation is missing; cannot verify Item 5'
 }
 
 $item5 = [ordered]@{
@@ -524,7 +541,7 @@ $item5 = [ordered]@{
         fg_enabled_detected       = $fgEnabledDetected
         sdk_presented_frames      = $sdkPresented
         presentmon_presented_frames = $pmPresentedTotal
-        note                      = 'Evidence only: fg off is env/log-confirmed; sdk counter not emitted by this host, Item 5 remains HOLD'
+        note                      = $(if ($item5Status -eq 'PASS' -and $null -eq $sdkPresented) { 'Owner-approved evidence PASS (2026-12-19): fg_enabled=false confirmed by env/log markers + fair.json frameGeneration=false; sdk counter not emitted by this host' } else { 'fg off confirmed; sdk counter not emitted by this host' })
     }
 }
 
