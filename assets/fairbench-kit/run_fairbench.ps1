@@ -1620,7 +1620,6 @@ try {
         $completedElapsedSec = 0.0
         $nextParityCheckUtc = [DateTime]::UtcNow.AddSeconds(2)
         $cityPanState = 0
-        $focusAssertSlot = -1
         $nextFocusRetryUtc = [DateTime]::UtcNow
 
         while ($true) {
@@ -1787,24 +1786,16 @@ try {
                     break
                 }
                 if (-not $NoInput -and $script:DirectorMode -ne 'director') {
-                    # Only steal the foreground when an input action is actually due, so
-                    # a tester working in another window is not yanked back every poll.
-                    $inputDue = $false
-                    if ($passIdx -eq 3) {
-                        if ([int][math]::Floor($inWorldSec / 5.0) -ne $focusAssertSlot) { $inputDue = $true }
-                        if ($CityTraversal -in @('sprint_pan', 'throttle_pan')) {
-                            $panPhaseNow = $inWorldSec % 10.0
-                            if (($cityPanState -eq 0 -and $panPhaseNow -ge 3.0 -and $panPhaseNow -lt 5.0) -or ($cityPanState -eq 1 -and $panPhaseNow -ge 5.0)) { $inputDue = $true }
-                        }
-                    } elseif ($passIdx -eq 0 -and $inWorldSec -lt 45) {
-                        if ($inWorldSec -ge $nextMoveNudge) { $inputDue = $true }
-                    } else {
-                        $cycNow = $inWorldSec % 30
-                        if (($cycNow -lt 20 -and -not $wDown) -or ($cycNow -ge 20 -and $wDown) -or ($inWorldSec -ge $nextMoveNudge)) { $inputDue = $true }
-                    }
+                    # Focus lease during measurement (owner decision 2026-12-18):
+                    # hold foreground for the whole in-world window so the
+                    # PresentMon display/present ratio stays valid (unfocused
+                    # display timing skews it: observed pass2 ratio 1.1621
+                    # unfocused vs ~1.000 focused). Focus-Window early-returns
+                    # when already foreground; menu/load phases outside this
+                    # branch only tap every 8s. Retry-throttled on failure.
+                    $inputDue = ($nowUtc -ge $nextFocusRetryUtc)
                     if ($inputDue -and $nowUtc -ge $nextFocusRetryUtc) {
                     if (Focus-Window $winProc) {
-                        if ($passIdx -eq 3) { $focusAssertSlot = [int][math]::Floor($inWorldSec / 5.0) }
                         if ($passIdx -eq 3) {
                             # Deterministic pass3_city traversal: forward sidewalk sprint/throttle + fixed camera pan pulses.
                             Send-KeyDown 0x57

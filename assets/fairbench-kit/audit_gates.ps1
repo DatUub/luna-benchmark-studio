@@ -224,6 +224,8 @@ foreach ($m in [regex]::Matches($combinedLog, '(?i)(?:remap[^\r\n]*active_miss|1
 $g2LruEvicted   = Get-IntMatches $combinedLog 'lru_evicted[=:\s]+(\d+)'
 $g2RtDispDrop   = Get-IntMatches $combinedLog 'dispatches_dropped_not_ready[=:\s]+(\d+)'
 $g2TitleFailAlloc = Get-IntMatches $combinedLog 'title_failed_allocations[=:\s]+(\d+)'
+$g2UpdNoSrc     = Get-IntMatches $combinedLog 'updates_without_source[=:\s]+(\d+)'
+$g2CopyNoSrc    = Get-IntMatches $combinedLog 'copies_without_source[=:\s]+(\d+)'
 
 # Live RT memory (> 0 MiB), check specifically in pass3_city if present, else combined
 $rtMemScopeText = if ($passData['pass3_city'].logText) { $passData['pass3_city'].logText } else { $combinedLog }
@@ -242,6 +244,8 @@ $maxActiveMiss = if ($g2RemapActiveMiss.Count) { ($g2RemapActiveMiss | Measure-O
 $maxLruEvicted = if ($g2LruEvicted.Count) { ($g2LruEvicted | Measure-Object -Maximum).Maximum } else { 0 }
 $maxRtDispDrop = if ($g2RtDispDrop.Count) { ($g2RtDispDrop | Measure-Object -Maximum).Maximum } else { 0 }
 $maxFailAlloc  = if ($g2TitleFailAlloc.Count) { ($g2TitleFailAlloc | Measure-Object -Maximum).Maximum } else { 0 }
+$maxUpdNoSrc   = if ($g2UpdNoSrc.Count) { ($g2UpdNoSrc | Measure-Object -Maximum).Maximum } else { 0 }
+$maxCopyNoSrc  = if ($g2CopyNoSrc.Count) { ($g2CopyNoSrc | Measure-Object -Maximum).Maximum } else { 0 }
 
 $g2Violations = @()
 if ($g2RefusedBad -gt 0) { $g2Violations += "refused_nonzero=$g2RefusedBad" }
@@ -253,6 +257,8 @@ if ($maxActiveMiss -gt 0) { $g2Violations += "remap_active_miss=$maxActiveMiss" 
 if ($maxLruEvicted -gt 0) { $g2Violations += "lru_evicted=$maxLruEvicted" }
 if ($maxRtDispDrop -gt 0) { $g2Violations += "dispatches_dropped_not_ready=$maxRtDispDrop" }
 if ($maxFailAlloc -gt 0) { $g2Violations += "title_failed_allocations=$maxFailAlloc" }
+if ($maxUpdNoSrc -gt 0) { $g2Violations += "updates_without_source=$maxUpdNoSrc" }
+if ($maxCopyNoSrc -gt 0) { $g2Violations += "copies_without_source=$maxCopyNoSrc" }
 
 $g2MissingCounters = @()
 if ($g2RefusedMatches.Count -eq 0) { $g2MissingCounters += 'refused' }
@@ -263,6 +269,25 @@ if ($g2GeomMatchesCount -eq 0) { $g2MissingCounters += 'geom' }
 if ($g2RemapActiveMiss.Count -eq 0) { $g2MissingCounters += 'remap_active_miss' }
 if ($g2LruEvicted.Count -eq 0) { $g2MissingCounters += 'lru_evicted' }
 if ($rtMemMbVals.Count -eq 0) { $g2MissingCounters += 'live_rt_memory' }
+
+# Hybrid evidence (owner decision 2026-12-18): mothercore hosts emit an
+# RT schema whose zero-valued fields are the equivalents of the missing
+# fairness counters. Record them as evidence only - G2 status is unchanged.
+$g2Equiv = $null
+if ($g2UpdNoSrc.Count -gt 0 -and $g2CopyNoSrc.Count -gt 0 -and $g2RtDispDrop.Count -gt 0 -and $g2TitleFailAlloc.Count -gt 0 -and $g2InstMisses.Count -gt 0) {
+    $g2Equiv = [ordered]@{
+        schema                         = 'mothercore-rt-v1'
+        updates_without_source_max     = $maxUpdNoSrc
+        copies_without_source_max      = $maxCopyNoSrc
+        dispatches_dropped_not_ready_max = $maxRtDispDrop
+        title_failed_allocations_max   = $maxFailAlloc
+        instance_misses_max            = $maxInstMiss
+        refused_bad                    = $g2RefusedBad
+        rtMemoryMaxMb                  = $rtMemMaxMb
+        equivalenceAllZero             = [bool]($maxUpdNoSrc -eq 0 -and $maxCopyNoSrc -eq 0 -and $maxRtDispDrop -eq 0 -and $maxFailAlloc -eq 0 -and $maxInstMiss -eq 0 -and $g2RefusedBad -eq 0)
+        note                           = 'Evidence only: mothercore RT equivalents recorded; G2 status remains HOLD pending owner schema decision'
+    }
+}
 
 $g2Status = 'PASS'
 $g2Detail = ''
@@ -275,6 +300,7 @@ if ($g2Violations.Count -gt 0) {
 } elseif ($g2MissingCounters.Count -gt 0) {
     $g2Status = 'HOLD'
     $g2Detail = "missing required RT counters: $($g2MissingCounters -join ', ')"
+    if ($g2Equiv) { $g2Detail += "; mothercore-rt-v1 equivalence evidence recorded (allZero=$($g2Equiv.equivalenceAllZero)) - status remains HOLD pending owner schema decision" }
 } elseif ($rtMemMaxMb -le 0) {
     $g2Status = 'HOLD'
     $g2Detail = "live RT memory <= 0 MiB in $rtMemScopeName (rt_10s_lines=$rtLinesAll)"
@@ -290,6 +316,7 @@ $g2 = [ordered]@{
     rtMemoryScope   = $rtMemScopeName
     rtMemoryMaxMb   = $rtMemMaxMb
     missingCounters = @($g2MissingCounters)
+    mothercoreRtEquivalence = $g2Equiv
     counts          = [ordered]@{
         refused_bad                  = $g2RefusedBad
         instance_misses              = $maxInstMiss
@@ -489,6 +516,12 @@ $item5 = [ordered]@{
     sdk_presented_frames        = $sdkPresented
     presentmon_presented_frames = $pmPresentedTotal
     delta                       = $item5Delta
+    evidence                    = [ordered]@{
+        fg_enabled_detected       = $fgEnabledDetected
+        sdk_presented_frames      = $sdkPresented
+        presentmon_presented_frames = $pmPresentedTotal
+        note                      = 'Evidence only: fg off is env/log-confirmed; sdk counter not emitted by this host, Item 5 remains HOLD'
+    }
 }
 
 # ==============================================================================
