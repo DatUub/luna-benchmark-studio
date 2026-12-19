@@ -27,7 +27,11 @@ param(
     [string]$PresentMonCsv = '',
     [string]$HwCsv = '',
     [string]$OutJson = '',
-    [string]$PassName = ''
+    [string]$PassName = '',
+    # Optional in-world measurement window start in PresentMon CSV TimeInMs.
+    # -1 keeps the full pass (legacy). Frame-time/FPS/stutter/low metrics use
+    # only rows at/after this time; raw row counters stay full-pass for gates.
+    [double]$MeasureStartMs = -1
 )
 
 $ErrorActionPreference = 'Continue'
@@ -321,6 +325,14 @@ $pmMetrics = [ordered]@{
         min     = $null
         max     = $null
     }
+    measurementWindow            = [ordered]@{
+        mode         = 'full_pass'
+        startMs      = $null
+        endMs        = $null
+        windowRows   = 0
+        excludedRows = 0
+        windowSeconds = 0.0
+    }
 }
 
 if ($PresentMonCsv -and (Test-Path -LiteralPath $PresentMonCsv)) {
@@ -331,6 +343,11 @@ if ($PresentMonCsv -and (Test-Path -LiteralPath $PresentMonCsv)) {
     $totalRows = 0
     $appFrames = 0
     $displayedFrames = 0
+    $excludedWindowRows = 0
+    $windowFirstMs = $null
+    $windowLastMs = $null
+    $windowFramesKept = 0
+    $useWindow = ($MeasureStartMs -ge 0)
 
     $sr = New-Object System.IO.StreamReader($PresentMonCsv, [Text.Encoding]::UTF8, $true)
     try {
@@ -344,6 +361,11 @@ if ($PresentMonCsv -and (Test-Path -LiteralPath $PresentMonCsv)) {
             $iMode     = if ($idx.ContainsKey('PresentMode')) { $idx['PresentMode'] } else { -1 }
             $iType     = if ($idx.ContainsKey('FrameType')) { $idx['FrameType'] } else { -1 }
             $iUntil    = if ($idx.ContainsKey('MsUntilDisplayed')) { $idx['MsUntilDisplayed'] } else { -1 }
+            $iTime     = if ($idx.ContainsKey('TimeInMs')) { $idx['TimeInMs'] } else { -1 }
+            if ($useWindow -and $iTime -lt 0) {
+                # Older CSV without TimeInMs: cannot window; fall back to full pass.
+                $useWindow = $false
+            }
 
             while ($null -ne ($line = $sr.ReadLine())) {
                 if ([string]::IsNullOrWhiteSpace($line)) { continue }
@@ -375,15 +397,27 @@ if ($PresentMonCsv -and (Test-Path -LiteralPath $PresentMonCsv)) {
                     }
                 }
 
+                $rowTimeMs = if ($iTime -ge 0 -and $iTime -lt $parts.Count) { Parse-Double $parts[$iTime] -1.0 } else { -1.0 }
                 if ($iPresents -ge 0 -and $iPresents -lt $parts.Count) {
                     $bp = Parse-Double $parts[$iPresents] -1.0
                     if ($bp -gt 0.0) {
-                        $ftList.Add($bp)
                         if ($iDisp -ge 0 -and $iDisp -lt $parts.Count) {
                             $dc = Parse-Double $parts[$iDisp] -1.0
                             if ($dc -gt 0.0) {
                                 $ratioList.Add($dc / $bp)
                             }
+                        }
+                        $inWindow = $true
+                        if ($useWindow -and $rowTimeMs -ge 0.0 -and $rowTimeMs -lt $MeasureStartMs) { $inWindow = $false }
+                        if ($inWindow) {
+                            $ftList.Add($bp)
+                            $windowFramesKept++
+                            if ($rowTimeMs -ge 0.0) {
+                                if ($null -eq $windowFirstMs -or $rowTimeMs -lt $windowFirstMs) { $windowFirstMs = $rowTimeMs }
+                                if ($null -eq $windowLastMs -or $rowTimeMs -gt $windowLastMs) { $windowLastMs = $rowTimeMs }
+                            }
+                        } else {
+                            $excludedWindowRows++
                         }
                     }
                 }
@@ -398,6 +432,25 @@ if ($PresentMonCsv -and (Test-Path -LiteralPath $PresentMonCsv)) {
     $pmMetrics.displayedFrames = $displayedFrames
     if ($totalRows -gt 0) {
         $pmMetrics.applicationFramePct = [math]::Round(100.0 * $appFrames / $totalRows, 2)
+    }
+    $winSeconds = 0.0
+    if ($useWindow) {
+        if ($null -ne $windowLastMs) {
+            $wStart = if ($null -ne $windowFirstMs) { [math]::Max($MeasureStartMs, $windowFirstMs) } else { $MeasureStartMs }
+            $winSeconds = [math]::Max(0.0, ($windowLastMs - $MeasureStartMs) / 1000.0)
+        }
+        $pmMetrics.measurementWindow.mode = 'in_world'
+        $pmMetrics.measurementWindow.startMs = [math]::Round($MeasureStartMs, 2)
+        if ($null -ne $windowLastMs) { $pmMetrics.measurementWindow.endMs = [math]::Round($windowLastMs, 2) }
+        $pmMetrics.measurementWindow.windowRows = $windowFramesKept
+        $pmMetrics.measurementWindow.excludedRows = $excludedWindowRows
+        $pmMetrics.measurementWindow.windowSeconds = [math]::Round($winSeconds, 2)
+    } else {
+        $pmMetrics.measurementWindow.windowRows = $windowFramesKept
+        $pmMetrics.measurementWindow.excludedRows = 0
+        if ($null -ne $windowLastMs -and $null -ne $windowFirstMs) {
+            $pmMetrics.measurementWindow.windowSeconds = [math]::Round((($windowLastMs - $windowFirstMs) / 1000.0), 2)
+        }
     }
 
     foreach ($k in ($modeCounts.Keys | Sort-Object { -$modeCounts[$_] })) {

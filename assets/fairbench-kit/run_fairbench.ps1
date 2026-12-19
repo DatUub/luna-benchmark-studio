@@ -715,20 +715,34 @@ function Write-ResultsScreenArtifacts {
         $pm = if ($data -and $data.presentmon) { $data.presentmon } else { $null }
         $frames = 0
         $avg = $null; $minF = $null; $maxF = $null; $low1 = $null; $low01 = $null
+        $metricTimeSec = [double]$st.elapsedSec
         if ($pm) {
-            $frames = if ($null -ne $pm.totalRows) { [int]$pm.totalRows } elseif ($null -ne $pm.validFrames) { [int]$pm.validFrames } else { 0 }
+            $win = $pm.measurementWindow
+            if ($win -and $null -ne $win.windowRows) {
+                # Ranking uses only the in-world measurement window.
+                $frames = [int]$win.windowRows
+                $metricTimeSec = if ($null -ne $win.windowSeconds) { [double]$win.windowSeconds } else { 0.0 }
+            } else {
+                $frames = if ($null -ne $pm.totalRows) { [int]$pm.totalRows } elseif ($null -ne $pm.validFrames) { [int]$pm.validFrames } else { 0 }
+            }
             $avg = $pm.avgFps
             if ($pm.maxMs -and [double]$pm.maxMs -gt 0) { $minF = [math]::Round(1000.0 / [double]$pm.maxMs, 2) }
             if ($pm.minMs -and [double]$pm.minMs -gt 0) { $maxF = [math]::Round(1000.0 / [double]$pm.minMs, 2) }
             $low1 = $pm.low1Fps; $low01 = $pm.low01Fps
         }
         $metrics += [pscustomobject]@{
-            pass = $sm.name; index = $sm.index; status = $st.status; timeSec = [double]$st.elapsedSec
+            pass = $sm.name; index = $sm.index; status = $st.status; timeSec = $metricTimeSec
             frames = $frames; avgFps = $avg; minFps = $minF; maxFps = $maxF; low1Fps = $low1; low01Fps = $low01
         }
     }
     $totalFrames = 0; $totalTime = 0.0; $weighted = 0.0
-    foreach ($m in $metrics) { $totalFrames += [int]$m.frames; $totalTime += [double]$m.timeSec; if ($m.avgFps -and $m.timeSec -gt 0) { $weighted += [double]$m.avgFps * [double]$m.timeSec } }
+    foreach ($m in $metrics) {
+        $totalFrames += [int]$m.frames
+        if ($null -ne $m.avgFps -and [double]$m.timeSec -gt 0) {
+            $totalTime += [double]$m.timeSec
+            $weighted += [double]$m.avgFps * [double]$m.timeSec
+        }
+    }
     $avgFps = if ($totalTime -gt 0 -and $weighted -gt 0) { [math]::Round($weighted / $totalTime, 2) } elseif ($totalFrames -gt 0 -and $totalTime -gt 0) { [math]::Round($totalFrames / $totalTime, 2) } else { $null }
     $mins = @($metrics | Where-Object { $_.minFps } | ForEach-Object { [double]$_.minFps })
     $maxs = @($metrics | Where-Object { $_.maxFps } | ForEach-Object { [double]$_.maxFps })
@@ -1517,6 +1531,8 @@ try {
         $metricsPath = Join-Path $runDir "metrics_pass${passIdx}.json"
         $activeStopFile = Join-Path $runDir "telemetry_stop_pass${passIdx}.flag"
         Remove-Item -LiteralPath $activeStopFile -Force -ErrorAction SilentlyContinue
+        $pmStartUtc = $null
+        $measureStartMs = -1.0
 
         $passStartUtc = [DateTime]::UtcNow
         Write-Host "`n--- Starting Pass $passIdx ($passName) ---" -ForegroundColor Yellow
@@ -1699,6 +1715,7 @@ try {
         if ($pmAvailable -and ($hasEtwRights -or -not $AllowNoEtw)) {
             $pmMaxTime = $WorldTimeoutSec + $PassDurationSec + 30
             try {
+                $pmStartUtc = [DateTime]::UtcNow
                 $activePmProc = Start-Process -FilePath $pmPath -ArgumentList @(
                     '--process_id', $rootPid,
                     '--timed', $pmMaxTime,
@@ -1845,6 +1862,10 @@ try {
             if (-not $worldReachedAt) {
                 if ($draws -ge 200) {
                     $worldReachedAt = $nowUtc
+                    # Ranking FPS excludes pre-world (menu/loading) frames: the
+                    # PresentMon window starts at world entry (TimeInMs base is
+                    # the capture start recorded just before PresentMon began).
+                    $measureStartMs = if ($pmStartUtc) { [math]::Max(0.0, ($worldReachedAt - $pmStartUtc).TotalMilliseconds) } else { 0.0 }
                     $passResults[$passName].reachedWorld = $true
                     Write-Host ("  In world after {0:N1}s (draws={1}, fps={2})" -f $elapsedSec, $draws, $fps) -ForegroundColor Green
                     if ($script:DirectorMode -eq 'director' -and $script:DirectorPassTimeline) {
@@ -2014,9 +2035,15 @@ try {
         }
         Clear-OrphanEtw
 
-        # Compute PresentMon + HW metrics for this pass
+        # Compute PresentMon + HW metrics for this pass.
+        # Ranking FPS only counts the in-world measurement window. When the world
+        # was never reached (crash/hang before world entry), exclude all frame
+        # times from ranking (sentinel) while keeping raw PresentMon row counts
+        # for the gates; raw tokens/loads stay recorded as excludedWindowRows.
+        $metricsStartMs = if ($worldReachedAt) { $measureStartMs } else { 1e15 }
         try {
-            & $telScript -Mode Metrics -PresentMonCsv $pmCsvPath -HwCsv $hwCsvPath -OutJson $metricsPath -PassName $passName
+            $telArgs = @('-Mode', 'Metrics', '-PresentMonCsv', $pmCsvPath, '-HwCsv', $hwCsvPath, '-OutJson', $metricsPath, '-PassName', $passName, '-MeasureStartMs', $metricsStartMs)
+            & $telScript @telArgs
         } catch { }
 
         # Parity gate: a pass only counts as COMPLETED when consoleValuesHeld=true; otherwise cancel run.

@@ -48,6 +48,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ".\run_fairbench.ps1" `
   -PassDurationSec 90
 ```
 
+## Ranking FPS Window (in-world only)
+
+Ranking FPS, 1% / 0.1% lows and stutter are measured **only while in world**. PresentMon
+records from just before the game starts, but menu, loading and save-check frames are excluded:
+the window begins at world entry (`draws >= 200`, the same moment the measurement timer starts).
+The raw row counters (`totalRows`, application frame percentage, display/present ratio) stay
+full-pass for the G1-G4 gates and Item 5, and `metrics_pass<N>.json` records the window under
+`presentmon.measurementWindow` (`mode: "in_world"`, `startMs`, `endMs`, `windowRows`,
+`excludedRows`, `windowSeconds`). Per-pass and overall `Average FPS`, `Min` / `Max`, `1%` / `0.1%`
+lows, `Time` and `Number of Frames` on the results screen come from this window. A run that never
+reaches the world has no ranking FPS (`windowRows: 0`, `avgFps: null`), though crash results are
+still delivered as normal ZIPs.
+
 ## Deterministic Pass 3 (`pass3_city`) Input
 
 `pass3_city` uses a fixed, repeatable keyboard + mouse injection schedule instead of any manual
