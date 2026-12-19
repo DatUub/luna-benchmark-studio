@@ -188,6 +188,8 @@ public static class FairBenchWin {
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, System.Text.StringBuilder sb, int max);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, System.Text.StringBuilder sb, int max);
 }
 '@
 }
@@ -821,7 +823,11 @@ function Focus-Window($procObj) {
         $h = $procObj.MainWindowHandle
         if ($h -eq [IntPtr]::Zero -or [FairBenchWin]::IsIconic($h)) { return $false }
         for ($attempt = 0; $attempt -lt 3; $attempt++) {
-            if ([FairBenchWin]::GetForegroundWindow() -eq $h) { return $true }
+            $fgNow = [FairBenchWin]::GetForegroundWindow()
+            if ($fgNow -eq $h) { return $true }
+            $fgNowPid = [uint32]0
+            [void][FairBenchWin]::GetWindowThreadProcessId($fgNow, [ref]$fgNowPid)
+            if ($fgNow -ne [IntPtr]::Zero -and $fgNowPid -eq [uint32]$procObj.Id) { return $true }
             # Attach to the foreground thread first: a background runner has no foreground
             # allowance, so SetForegroundWindow alone is refused and keys never reach the
             # game. Attaching shares the foreground thread's input queue for the call.
@@ -1609,6 +1615,7 @@ try {
         $lastTelemetryVram = -1
         $winProc = $null
         $nextEnterUtc = ([DateTime]::UtcNow).AddSeconds(12)
+        $nextFocusLogUtc = [DateTime]::MinValue
         $menuFallbackKeys = @([byte]0x0D, [byte]0x20)
         $menuFallbackIndex = 0
         $nextMenuDismissSec = 10.0
@@ -1773,6 +1780,18 @@ try {
                     if (Focus-Window $winProc) {
                         Send-KeyTap $entryVk 120
                         Write-Host ("  Menu entry: sent vk=0x{0:X2}" -f [int]$entryVk) -ForegroundColor DarkGray
+                    } elseif ($nowUtc -ge $nextFocusLogUtc) {
+                        $nextFocusLogUtc = $nowUtc.AddSeconds(10)
+                        $fgH = [FairBenchWin]::GetForegroundWindow()
+                        $fgP = [uint32]0
+                        [void][FairBenchWin]::GetWindowThreadProcessId($fgH, [ref]$fgP)
+                        $fgTitle = New-Object System.Text.StringBuilder 256
+                        [void][FairBenchWin]::GetWindowText($fgH, $fgTitle, 256)
+                        $fgClass = New-Object System.Text.StringBuilder 256
+                        [void][FairBenchWin]::GetClassName($fgH, $fgClass, 256)
+                        $gameH = [IntPtr]::Zero
+                        try { if ($winProc) { $winProc.Refresh(); $gameH = $winProc.MainWindowHandle } } catch { }
+                        Write-Host ("  Menu entry: focus wait (game hwnd=0x{0:X} pid={1}; fg hwnd=0x{2:X} pid={3} class='{4}' title='{5}'; draws={6})" -f [int64]$gameH, [int]$winProc.Id, [int64]$fgH, [int]$fgP, $fgClass.ToString(), $fgTitle.ToString(), $draws) -ForegroundColor DarkYellow
                     }
                     $menuFallbackIndex++
                     $nextEnterUtc = $nowUtc.AddSeconds(8)
