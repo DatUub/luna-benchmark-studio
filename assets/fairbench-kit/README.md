@@ -1,8 +1,8 @@
 # FairBench-Kit
 
 Unified 4-pass parity benchmark suite with fail-fast cancellation, crash-safe unbuffered logging,
-input-injection cleanup, TDR forensics, automated 4-Gate + Item 5 auditing, and clean-only atomic
-ZIP delivery for Luna Benchmark Studio.
+input-injection cleanup, TDR forensics, automated 4-Gate + Item 5 auditing, a memory watchdog,
+and atomic ZIP delivery for Luna Benchmark Studio.
 
 ## Directory Structure
 
@@ -13,7 +13,12 @@ ZIP delivery for Luna Benchmark Studio.
 - `collect_telemetry.ps1` - 1 Hz hardware/process telemetry sampler (`hw_telemetry_pass<N>.csv`) and
   PresentMon ETW metrics parser (`metrics_pass<N>.json`).
 - `config\series_s.json`, `config\series_x.json` - Console parity `settings.ini` (90 keys), readback
-  expectations, 38 fair env switches, and shortcut/downscale/shader-replacement rules.
+  expectations, 46 fair env switches, and shortcut/downscale/shader-replacement rules.
+- `scripts\memguard.ps1` - Memory watchdog. Started by `run_fairbench.ps1`, it samples memory every
+  0.5 s and stops only the benched build tree when the thresholds in `fair\memory.json` trip.
+- `fair\memory.json` - Memory watchdog thresholds in MB and seconds.
+- `fair\cuts.json` - The 19 Dec shortcut patterns scanned in each pass log. The runner merges this
+  list with the per-profile `cuts` in `config\`, without duplicates.
 - `saves\pass0_prologue\` - Cold-boot + opening cutscene (`(Autosave) Prologue`), read-only snapshot.
 - `saves\pass1_save1\` - Save 1 (`Gone Fishing`), read-only snapshot.
 - `saves\pass2_save2\` - Save 2 (`(Autosave) Lab Fees`), read-only snapshot.
@@ -23,9 +28,11 @@ ZIP delivery for Luna Benchmark Studio.
 - `tools\PresentMon.exe` - Intel PresentMon 2.6.1.
 - `out\` (created at runtime) - Atomic final ZIPs (`fairbench_<build>_<commit>_<profile>.zip`) and
   `<run_id>.ready` markers. Written when all 4 passes complete cleanly with
-  `consoleValuesHeld=true`, and also when a run crashes (`failureKind: "CRASHED"`): a crash is a
-  result and is delivered as a normal ZIP (the ZIP carries `crash_report.json`, per-pass statuses
-  and `run_summary.json` with `overallStatus: "CANCELLED"`, `failureKind: "CRASHED"`).
+  `consoleValuesHeld=true`, when a run crashes (`failureKind: "CRASHED"`), and when the memory
+  watchdog stops a build (`failureKind: "out_of_memory"`): a crash and an out-of-memory stop are
+  both results and are delivered as normal ZIPs. The ZIP carries `crash_report.json`, per-pass
+  statuses, `run_summary.json`, `build-info.json` when a manifest exists, and for an out-of-memory
+  stop also `OUT-OF-MEMORY.json`.
 - `zips\` (created at runtime) - Mirrored result ZIP copy for Luna Benchmark Studio
   (`recent_result_zips` / `export_activity_zips` watch folder). Receives clean runs and crash-result
   ZIPs (same scrub, mirror and `.ready` treatment).
@@ -61,6 +68,97 @@ lows, `Time` and `Number of Frames` on the results screen come from this window.
 reaches the world has no ranking FPS (`windowRows: 0`, `avgFps: null`), though crash results are
 still delivered as normal ZIPs.
 
+## 19 Dec 2026 Protections (activity-bench-kit-4 Port)
+
+These rules were ported from kit 4 dated 19 Dec 2026 and reimplemented in this kit's style and
+file layout. The defaults in "Timeouts, Warm Cache & Dry-Run Options" below are unchanged:
+4 passes at `-PassDurationSec 90` by default, in-world FPS only, cold wipe scoped to the bench
+working cache directory, per-family build-info parity overrides, and the warn-only gate schema
+v1 shape are all preserved.
+
+### Fair-test switches
+
+Both profile configs now carry the eight switches kit 4 added on 19 Dec, on top of the 38 that
+were already here: `COMPILE_ASYNC=0` and `LAZY_PIPELINES=0` so draws wait for their shaders
+instead of being skipped, plus `DEPTH_OF_FIELD`, `AIM_VIGNETTE`, `DARK_EDGES`, `HEAT_HAZE`,
+`FILM_GRAIN` and `LENS_FLARES` all forced on. Together with the existing `VIGNETTE` and `DOF`
+switches, every screen effect is forced on. The runner applies each switch under every detected
+prefix, and the applied non-empty values are recorded in `manifest.json` under `appliedEnvVars`
+and in `fair.json` under the same key. Empty values remove the variable so the build keeps its
+own default, exactly as before.
+
+### Log shortcut cuts
+
+Each pass log is scanned for the cut patterns in `config\series_*.json` merged with
+`fair\cuts.json`. The scan is the same one that already fed `Test-ConsoleParity`, now covering
+the kit 4 additions: draws skipped while their pipeline is made, the wider post-effects pattern
+covering a vignette left out and screen effects left out set to false, and draws dropped while
+their pipeline is missing. The last pattern is averaged over every reading in the log and is
+recorded only when the mean reaches 0.05 dropped per frame, with the average and reading counts
+stored on the finding.
+
+What is recorded and what is enforced stays as it was. A cut match is recorded in `fair.json`
+as a `shortcut_or_override` finding and in the pass result as `logCutFindings`, and it appears
+in the parity detail text when parity already fails. A generic cut alone does not flip
+`consoleValuesHeld`. Only the pre-existing downscale and shader-replacement cuts flip it, and
+the G1-G4 plus Item 5 gates keep their own counter rules in `audit_gates.ps1`. The gate receipt
+counts the two newest lines as evidence under G1 without changing any gate status, and
+dropped-per-frame counts remain tolerated evidence under the non-strict drop policy. Three
+FairBench-only cuts remain in the profile configs: resolution downscale below the console
+target, shader replacement active, and frame generation active.
+
+### Memory watchdog
+
+`scripts\memguard.ps1` runs for the whole bench with thresholds from `fair\memory.json`:
+free RAM under 500 MB stops the build at once, free RAM under 1000 MB for 2 s stops it, and
+below 4000 MB free it also stops when commit headroom falls under 2048 MB or when the recent
+fall rate projects blowout within 2 s. Sampling is every 0.5 s and the heartbeat file
+`memguard.alive` in the run directory is refreshed about every second. The runner fails closed
+with a clear message if no fresh heartbeat appears within 20 s of starting it, and it restarts
+the watchdog once if the heartbeat is lost mid-pass before failing closed.
+
+The watchdog stops only the benched build tree. It resolves the root pid from the `-TargetPid`
+argument and from `memguard.pid`, which the runner publishes after each launch and removes when
+the pass ends. A pid whose process name does not match the benched exe is refused, descendants
+come from that root only, and nothing is killed by process name alone. Before killing, it
+writes `memguard_oom.txt` in the run directory. The runner reads that marker before its crash
+path, records the pass as `OUT_OF_MEMORY` with `failureKind: "out_of_memory"`, writes
+`OUT-OF-MEMORY.json`, skips every retry and switch search for that pass, and delivers the normal
+result ZIP through the same path as a crash result. The watchdog log stays in the run directory
+as `memguard.log`. Its heartbeat, quit and pid files are removed at the end of the run.
+Replay mode for tests: `memguard.ps1 -Replay "free:left,free:left,..."` prints the reading at
+which the rule would stop, or `no stop`.
+
+### Shader-compile retry for a slow black pass
+
+A completed pass that reached the world with an in-world average under 5 fps is treated as
+still making its first shaders and runs again with the cache kept. This kit takes no game
+screenshots, so it has no black-picture pixel check: the completed in-world window under 5 fps
+is the trigger, where kit 4 also required its black screenshot verdict. The budget matches
+kit 4: one shared counter for the whole run, at most 3 retries in total, and no switch is
+blamed for a retry. The per-pass `compileRetries`, `compileRetryReason` and `attempts` fields
+and the run-level `compileRetries` in `fair.json`, `run_summary.json`, `crash_report.json` and
+`manifest.json` record what happened. Crashed, hung, aborted and out-of-memory passes never
+retry through this path, and a retried pass0 does not re-run the cold cache wipe.
+
+### Stale frame-time recordings
+
+An interrupted run can leave its PresentMon ETW session behind, and later captures then lose
+events. Before starting PresentMon for a pass, after each pass, and again in the final cleanup,
+the runner stops only sessions named `FairBench_Pass<N>` through `logman`, which is the
+`--session_name` this kit passes to PresentMon along with `--stop_existing_session`. Kit 4 does
+the equivalent for its own `Bench_<tag>` sessions right before it starts PresentMon. Sessions
+belonging to other tools are never stopped, and the pass CSV and error log in the run directory
+are removed before each attempt so a stale output file cannot be picked up. Stopped session
+names are recorded in `fair.json` under `staleEtwCleanup`.
+
+### Re-run ZIPs carry build-info.json
+
+Every result ZIP now carries the source `build-info.json` manifest when one exists. A re-run
+name such as `vodka-ss-2` or `vodka-sx-055` resolves back to the base build manifest, so the
+re-run ZIP includes it just like a first-run ZIP. The same file is copied into the manual audit
+bundle for non-delivered cancelled runs.
+
 ## Deterministic Pass 3 (`pass3_city`) Input
 
 `pass3_city` uses a fixed, repeatable keyboard + mouse injection schedule instead of any manual
@@ -86,7 +184,9 @@ The runner stops the current pass and marks remaining passes `SKIPPED` when a pa
 - crashes (`ExitCode != 0` or a `0x887A0005` / DXGI device-removed log line) -> failureKind
   `CRASHED`,
 - hangs or stalls for more than `-StallThresholdSec` (default 15 s) with no new frames/presents or
-  log heartbeats (or misses the world-load timeout) -> failureKind `HUNG_TIMEOUT`, or
+  log heartbeats (or misses the world-load timeout) -> failureKind `HUNG_TIMEOUT`,
+- is stopped by the memory watchdog because the machine is about to run out of RAM ->
+  failureKind `out_of_memory`, or
 - fails setup -> failureKind `SETUP_FAILED`.
 
 On any failure the runner immediately kills the game + PresentMon, releases all injected
@@ -102,13 +202,21 @@ scrub, mirror to `zips\`, `%TEMP%\fairbench-latest\` and `-StudioZipDir` when se
 `FAIRBENCH_ZIP=<full_path>`. The ZIP contains the crash report, pass statuses and summary so the
 result is inspectable without a separate folder.
 
+**Out of memory is a result too.** When the memory watchdog stops a build
+(`failureKind: "out_of_memory"`), the run takes the same normal result ZIP path as a crash:
+the ZIP carries `OUT-OF-MEMORY.json`, the watchdog log and marker, `crash_report.json` with
+`outOfMemory: true`, and a `.ready` file with `outOfMemoryResult: true`. No retry and no switch
+search runs after a watchdog stop. A clean run, a crash result and an out-of-memory result all
+use this one delivery path.
+
 Any other cancellation (hang/timeout, setup failure, incomplete pass set) is fail-closed: the full
 audit set is copied to `failed_runs\<run_id>\`, no `.zip` or `.ready` is written into `out\`,
 `zips\`, `%TEMP%\fairbench-latest\` or `-StudioZipDir` (prior clean ZIPs are left untouched), and
 the run prints `FAIRBENCH_CANCELLED=<failed_runs path>`.
 
 A clean run completes with **all four passes (`pass0_prologue`..`pass3_city`) at `COMPLETED` and
-`consoleValuesHeld=true`**; both clean runs and crash results use the same atomic delivery path.
+`consoleValuesHeld=true`**; clean runs, crash results and out-of-memory results use the same
+atomic delivery path.
 
 ## Timeouts, Warm Cache & Dry-Run Options
 

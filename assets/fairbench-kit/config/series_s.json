@@ -184,6 +184,38 @@
         {
             "name": "SHADER_OPT",
             "value": ""
+        },
+        {
+            "name": "COMPILE_ASYNC",
+            "value": "0"
+        },
+        {
+            "name": "LAZY_PIPELINES",
+            "value": "0"
+        },
+        {
+            "name": "DEPTH_OF_FIELD",
+            "value": "on"
+        },
+        {
+            "name": "AIM_VIGNETTE",
+            "value": "on"
+        },
+        {
+            "name": "DARK_EDGES",
+            "value": "on"
+        },
+        {
+            "name": "HEAT_HAZE",
+            "value": "on"
+        },
+        {
+            "name": "FILM_GRAIN",
+            "value": "on"
+        },
+        {
+            "name": "LENS_FLARES",
+            "value": "on"
         }
     ],
     "settingsIni": {
@@ -384,11 +416,15 @@
             "what": "pipelines dropped while compiling (missing draws)"
         },
         {
+            "pattern": "draws skipped while their pipeline is made",
+            "what": "draws skipped while their pipeline is made (missing draws)"
+        },
+        {
             "pattern": "LEAVE_OUT|left out of",
             "what": "shaders or draws left out"
         },
         {
-            "pattern": "strips|vignette .*off|no (dof|lens flare)",
+            "pattern": "strips|vignette .*off|no (dof|lens flare)|vignette left out|screen effects left out.*=false",
             "what": "post effects removed"
         },
         {
@@ -402,6 +438,10 @@
         {
             "pattern": "(fast.?float|half precision|f16 native)[^=\\n]*\\b(on|live|active)\\b",
             "what": "shader precision lowered"
+        },
+        {
+            "pattern": "dropped per frame: (0\\.[1-9]|[1-9][0-9.]*) without a host pipeline",
+            "what": "draws dropped while their pipeline is missing"
         },
         {
             "pattern": "stream loads refused [1-9][0-9]* for the title's budget",

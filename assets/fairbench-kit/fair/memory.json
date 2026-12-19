@@ -1,0 +1,9 @@
+{
+    "_about": "FairBench memory watchdog thresholds, read by scripts\\memguard.ps1. All values in MB or seconds. Sampling is every 0.5 s; the guard stops only the benched build tree when free RAM is about to run out, so a build that merely uses a lot of RAM is left alone.",
+    "free_critical_mb": 500,
+    "free_low_mb": 1000,
+    "free_low_seconds": 2,
+    "falling_below_mb": 4000,
+    "falling_look_ahead_seconds": 2,
+    "commit_left_mb": 2048
+}

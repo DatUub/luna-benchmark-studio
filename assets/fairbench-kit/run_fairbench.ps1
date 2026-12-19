@@ -42,6 +42,10 @@ param(
 $ErrorActionPreference = 'Continue'
 $KitRoot = $PSScriptRoot
 $Inv = [Globalization.CultureInfo]::InvariantCulture
+# Explicit import: with stdout redirected (piped or file launch), Windows
+# PowerShell 5.1 does not autoload the Utility functions this runner relies
+# on (Get-FileHash). Importing up front keeps piped launches working.
+try { Import-Module Microsoft.PowerShell.Utility -ErrorAction Stop } catch { }
 
 # ==============================================================================
 # C# Helpers: Unbuffered Process Log Pump, Window/Input, NVAPI Read-Only Query
@@ -993,39 +997,163 @@ function Resolve-GameWindowProc([int]$rootPid) {
 }
 
 function Clear-OrphanEtw {
-    if (-not (Get-Command logman -ErrorAction SilentlyContinue)) { return }
+    # Stale frame-time recordings from an interrupted FairBench run: an ETW
+    # session we started (FairBench_Pass<N>, the --session_name this kit
+    # passes to PresentMon) that was never stopped makes later PresentMon
+    # captures lose events. Stop only those sessions. Sessions from other
+    # tools, and the Bench_* sessions of other kits, are left alone.
+    # Returns the session names stopped (empty when logman is unavailable).
+    $stopped = New-Object System.Collections.Generic.List[string]
+    if (-not (Get-Command logman -ErrorAction SilentlyContinue)) { return @() }
     try {
         $lines = @(& logman query -ets 2>$null)
         foreach ($l in $lines) {
-            if ($l -match '^\s*((?:FairBench|Bench)_[A-Za-z0-9_\-\.]+)\s') {
+            if ($l -match '^\s*(FairBench_Pass\d+)\s') {
                 & logman stop $Matches[1] -ets 2>$null | Out-Null
+                $stopped.Add($Matches[1])
             }
         }
     } catch { }
+    return @($stopped.ToArray())
 }
 
-function Get-SiblingBuildInfo([string]$exeFull, [string]$buildName) {
+function Get-BlackPassRetryReason {
+    param(
+        [bool]$CompletedMeasurement,
+        [bool]$Aborted,
+        [bool]$ReachedWorld,
+        [object]$AvgFps,
+        [int]$CompileRetries
+    )
+    # 19 Dec shader-compile retry, adapted to this kit. Kit 4's bench fails a
+    # pass whose picture is black; FairBench takes no game screenshots, so it
+    # uses the in-world window itself: a completed pass that reached the
+    # world with an in-world average under 5 fps is still waiting on its
+    # first shaders (seconds a frame) and runs again with the cache kept.
+    # The budget is kit 4's: one shared counter for the whole run, at most 3
+    # retries in total, and a retried pass blames no switch. Crashed, hung or
+    # aborted passes never enter this path.
+    if (-not $CompletedMeasurement) { return $null }
+    if ($Aborted) { return $null }
+    if (-not $ReachedWorld) { return $null }
+    if ($null -eq $AvgFps) { return $null }
+    if ([double]$AvgFps -ge 5) { return $null }
+    if ($CompileRetries -ge 3) { return $null }
+    return "reached the world but in-world avgFps $AvgFps < 5 while its first shaders are made"
+}
+
+function Resolve-BuildInfoFile([string]$exeFull, [string]$buildName) {
+    # Locate the build-info manifest for this build. A re-run name such as
+    # vodka-ss-2 (or vodka-sx-055) strips back to the base build name, so its
+    # results zip still carries build-info.json. Returns the path or $null.
     $dirs = New-Object System.Collections.Generic.List[string]
     $exeDir = Split-Path -Parent $exeFull
     $dirs.Add($exeDir)
     $dirs.Add((Split-Path -Parent $exeDir))
+    $candidateNames = New-Object System.Collections.Generic.List[string]
+    foreach ($name in @($buildName, (($buildName -replace '-(ss|sx)(-[^-]+)?$', '') -replace '-series-[sx]$', ''))) {
+        if ($name -and $name -notin $candidateNames) { $candidateNames.Add($name) }
+    }
     foreach ($d in $dirs) {
         if (-not $d) { continue }
-        if ($buildName) {
-            $p = Join-Path $d "build-info\$buildName.json"
-            if (Test-Path -LiteralPath $p) {
-                try { return (Get-Content -LiteralPath $p -Raw | ConvertFrom-Json) } catch { }
-            }
+        foreach ($name in $candidateNames) {
+            $p = Join-Path $d "build-info\$name.json"
+            if (Test-Path -LiteralPath $p) { return $p }
         }
+    }
+    foreach ($d in $dirs) {
+        if (-not $d) { continue }
         $biDir = Join-Path $d 'build-info'
         if (Test-Path -LiteralPath $biDir) {
             foreach ($f in Get-ChildItem -LiteralPath $biDir -Filter '*.json' -ErrorAction SilentlyContinue) {
                 try {
                     $j = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json
-                    if ($j.runExe -and (Split-Path -Leaf $exeFull) -ieq (Split-Path -Leaf "$($j.runExe)")) { return $j }
+                    if ($j.runExe -and (Split-Path -Leaf $exeFull) -ieq (Split-Path -Leaf "$($j.runExe)")) { return $f.FullName }
                 } catch { }
             }
         }
+    }
+    return $null
+}
+
+function Copy-BuildInfoToStage([string]$StageDir, [string]$BuildInfoPath, $BuildInfoHint) {
+    # Puts the source build-info manifest into a result stage directory as
+    # build-info.json. A re-run name resolves through Resolve-BuildInfoFile,
+    # so the copy lands for vodka-ss-2 style runs too.
+    if (-not $StageDir) { return $false }
+    New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+    if ($BuildInfoPath -and (Test-Path -LiteralPath $BuildInfoPath)) {
+        Copy-Item -LiteralPath $BuildInfoPath -Destination (Join-Path $StageDir 'build-info.json') -Force
+        return $true
+    }
+    if ($BuildInfoHint) {
+        ($BuildInfoHint | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath (Join-Path $StageDir 'build-info.json') -Encoding utf8
+        return $true
+    }
+    return $false
+}
+
+# Memory watchdog state (scripts\memguard.ps1, thresholds in fair\memory.json).
+$script:MemGuardProc = $null
+$script:MemGuardStateDir = ''
+$script:OomMarkerText = $null
+function Test-MemGuardAlive {
+    if (-not $script:MemGuardStateDir) { return $false }
+    $aliveFile = Join-Path $script:MemGuardStateDir 'memguard.alive'
+    if (-not (Test-Path -LiteralPath $aliveFile)) { return $false }
+    try { return (((Get-Date) - (Get-Item -LiteralPath $aliveFile).LastWriteTime).TotalSeconds -lt 10) } catch { return $false }
+}
+function Start-MemGuard {
+    if (Test-MemGuardAlive) { return }
+    if ($script:MemGuardProc -and -not $script:MemGuardProc.HasExited) {
+        try { Stop-Process -Id $script:MemGuardProc.Id -Force -ErrorAction SilentlyContinue } catch { }
+        $script:MemGuardProc = $null
+    }
+    $guardScript = Join-Path $KitRoot 'scripts\memguard.ps1'
+    if (-not (Test-Path -LiteralPath $guardScript)) {
+        throw "The memory watchdog did not start, so the bench stops here: $guardScript is missing, and without it a build can freeze the PC."
+    }
+    $guardArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$guardScript`"",
+        '-ParentPid', $PID, '-StateDir', "`"$script:MemGuardStateDir`"",
+        '-PidFile', "`"$(Join-Path $script:MemGuardStateDir 'memguard.pid')`"",
+        '-TargetName', $exeStem,
+        '-LogFile', "`"$(Join-Path $script:MemGuardStateDir 'memguard.log')`"")
+    $script:MemGuardProc = Start-Process powershell -ArgumentList $guardArgs -WindowStyle Hidden -PassThru
+    for ($i = 0; $i -lt 40 -and -not (Test-MemGuardAlive); $i++) { Start-Sleep -Milliseconds 500 }
+    if (-not (Test-MemGuardAlive)) {
+        throw "The memory watchdog did not start, so the bench stops here: without it a build can freeze the PC. No heartbeat appeared in $($script:MemGuardStateDir) within 20 s."
+    }
+    Write-Host "  memory watchdog running (pid $($script:MemGuardProc.Id))"
+}
+function Stop-MemGuard {
+    if (-not $script:MemGuardStateDir) { return }
+    try { New-Item -ItemType File -Force -Path (Join-Path $script:MemGuardStateDir 'memguard.quit') | Out-Null } catch { }
+    if ($script:MemGuardProc) {
+        try {
+            if (-not $script:MemGuardProc.HasExited) { [void]$script:MemGuardProc.WaitForExit(3000) }
+            if (-not $script:MemGuardProc.HasExited) { Stop-Process -Id $script:MemGuardProc.Id -Force -ErrorAction SilentlyContinue }
+        } catch { }
+        $script:MemGuardProc = $null
+    }
+    foreach ($transient in @('memguard.alive', 'memguard.quit', 'memguard.pid')) {
+        Remove-Item -LiteralPath (Join-Path $script:MemGuardStateDir $transient) -Force -ErrorAction SilentlyContinue
+    }
+}
+function Read-OomMarker {
+    if (-not $script:MemGuardStateDir) { return $null }
+    $markerFile = Join-Path $script:MemGuardStateDir 'memguard_oom.txt'
+    if (-not (Test-Path -LiteralPath $markerFile)) { return $null }
+    try {
+        $text = [IO.File]::ReadAllText($markerFile).Trim()
+        if ($text) { return $text }
+    } catch { }
+    return $null
+}
+
+function Get-SiblingBuildInfo([string]$exeFull, [string]$buildName) {
+    $path = Resolve-BuildInfoFile $exeFull $buildName
+    if ($path) {
+        try { return (Get-Content -LiteralPath $path -Raw | ConvertFrom-Json) } catch { }
     }
     return $null
 }
@@ -1179,6 +1307,7 @@ function Format-ParityMismatch($parity) {
             }
             if ($f -and $f.kind -eq 'shortcut_or_override') {
                 $text = "override {0} ({1})" -f $f.what, $f.match
+                if ($f.PSObject.Properties['averagePerFrame']) { $text += (" (average_per_frame={0}, readings={1})" -f $f.averagePerFrame, $f.readings) }
                 if ($parts -notcontains $text) { $parts += $text }
             }
         }
@@ -1236,14 +1365,39 @@ function Test-ConsoleParity([string]$logText) {
     $downscaleDetected = $false
     $shaderReplacementDetected = $false
     if ($logText) {
-        foreach ($cut in $cfg.cuts) {
+        # Shortcut scan. The merged list is the profile config cuts plus
+        # fair\cuts.json (loaded once in preflight, de-duplicated there).
+        # A match is recorded as a shortcut_or_override finding in fair.json
+        # and the pass result. As before, a generic cut alone does not flip
+        # consoleValuesHeld: only the downscale and shader-replacement cuts
+        # do, and G1 keeps its own counter rules in audit_gates.ps1.
+        $allCuts = if ($script:AllCuts -and $script:AllCuts.Count) { $script:AllCuts } else { $cfg.cuts }
+        foreach ($cut in $allCuts) {
             $m = [regex]::Match($logText, $cut.pattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase)
-            if ($m.Success) {
-                $snippet = $m.Value.Substring(0, [math]::Min(180, $m.Value.Length))
-                $findingsList.Add([pscustomobject]@{ kind = 'shortcut_or_override'; what = $cut.what; match = $snippet })
-                if ($cut.what -match 'downscale') { $downscaleDetected = $true; $held = $false }
-                if ($cut.what -match 'shader replacement') { $shaderReplacementDetected = $true; $held = $false }
+            if (-not $m.Success) { continue }
+            $snippet = $m.Value.Substring(0, [math]::Min(180, $m.Value.Length))
+            if ($cut.what -eq 'draws dropped while their pipeline is missing') {
+                # Averaged over every reading of the run, not one reading:
+                # recorded only when the mean reaches 0.05 dropped per frame.
+                $dropVals = @()
+                foreach ($dm in [regex]::Matches($logText, 'dropped per frame:\s*([0-9.]+)\s+without a host pipeline', [Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+                    $parsed = 0.0
+                    if ([double]::TryParse($dm.Groups[1].Value, [Globalization.NumberStyles]::Float, $Inv, [ref]$parsed)) { $dropVals += $parsed }
+                }
+                $dropAvg = if ($dropVals.Count) { ($dropVals | Measure-Object -Average).Average } else { 0.0 }
+                if ($dropAvg -ge 0.05) {
+                    $findingsList.Add([pscustomobject]@{
+                        kind = 'shortcut_or_override'; what = $cut.what; match = $snippet
+                        averagePerFrame = [math]::Round($dropAvg, 2)
+                        readingsDropping = @($dropVals | Where-Object { $_ -gt 0 }).Count
+                        readings = $dropVals.Count
+                    })
+                }
+                continue
             }
+            $findingsList.Add([pscustomobject]@{ kind = 'shortcut_or_override'; what = $cut.what; match = $snippet })
+            if ($cut.what -match 'downscale') { $downscaleDetected = $true; $held = $false }
+            if ($cut.what -match 'shader replacement') { $shaderReplacementDetected = $true; $held = $false }
         }
     }
     $noReadback = [bool]($noReadback -and -not $downscaleDetected -and -not $shaderReplacementDetected)
@@ -1293,8 +1447,30 @@ $cfgFile = Join-Path $KitRoot ("config\" + $(if ($Profile -eq 'series-s') { 'ser
 if (-not (Test-Path -LiteralPath $cfgFile)) { throw "Profile config missing: $cfgFile" }
 $cfg = Get-Content -LiteralPath $cfgFile -Raw | ConvertFrom-Json
 
+# Merged shortcut list: profile config cuts plus fair\cuts.json, de-duplicated
+# by pattern and description. A missing or unreadable fair\cuts.json leaves
+# the profile list untouched (standalone kit copies keep working).
+$allCutsList = New-Object System.Collections.Generic.List[object]
+$seenCuts = New-Object System.Collections.Generic.HashSet[string]
+foreach ($cut in @($cfg.cuts)) {
+    $cutKey = "$($cut.pattern)`n$($cut.what)"
+    if ($seenCuts.Add($cutKey)) { $allCutsList.Add([pscustomobject]@{ pattern = [string]$cut.pattern; what = [string]$cut.what }) }
+}
+$fairCutsPath = Join-Path $KitRoot 'fair\cuts.json'
+if (Test-Path -LiteralPath $fairCutsPath) {
+    try {
+        foreach ($cut in @((Get-Content -LiteralPath $fairCutsPath -Raw | ConvertFrom-Json).cuts)) {
+            $cutKey = "$($cut.pattern)`n$($cut.what)"
+            if ($seenCuts.Add($cutKey)) { $allCutsList.Add([pscustomobject]@{ pattern = [string]$cut.pattern; what = [string]$cut.what }) }
+        }
+    } catch { }
+}
+$script:AllCuts = $allCutsList.ToArray()
+
 $buildInfoHint = $null
+$buildInfoPath = $null
 if (-not $BuildName) { $BuildName = $exeStem }
+$buildInfoPath = Resolve-BuildInfoFile $ExePath $BuildName
 $buildInfoHint = Get-SiblingBuildInfo $ExePath $BuildName
 # Per-family build-info manifest: parity expectation overrides (owner 2026-12-19,
 # e.g. clancy reports gamma on a different scale than series-s expects) and
@@ -1362,13 +1538,19 @@ if (-not $CommitId -and $RepoPath -and (Test-Path -LiteralPath $RepoPath)) {
     try { $CommitId = ((& git -C $RepoPath rev-parse --short HEAD 2>$null) -join '').Trim() } catch { }
 }
 if (-not $CommitId) {
-    # Check adjacent build-info if available
-    $bi = Join-Path (Split-Path -Parent $KitRoot) "build-info\$BuildName.json"
-    if (Test-Path -LiteralPath $bi) {
-        try {
-            $bj = Get-Content -LiteralPath $bi -Raw | ConvertFrom-Json
-            if ($bj.commit) { $CommitId = "$($bj.commit)".Substring(0, [math]::Min(8, "$($bj.commit)".Length)) }
-        } catch { }
+    # Check adjacent build-info if available (re-run names resolve to the
+    # base build manifest through Resolve-BuildInfoFile).
+    if ($buildInfoHint -and $buildInfoHint.commit) {
+        $CommitId = "$($buildInfoHint.commit)".Substring(0, [math]::Min(8, "$($buildInfoHint.commit)".Length))
+    } else {
+        $bi = $buildInfoPath
+        if (-not $bi) { $bi = Join-Path (Split-Path -Parent $KitRoot) "build-info\$BuildName.json" }
+        if ($bi -and (Test-Path -LiteralPath $bi)) {
+            try {
+                $bj = Get-Content -LiteralPath $bi -Raw | ConvertFrom-Json
+                if ($bj.commit) { $CommitId = "$($bj.commit)".Substring(0, [math]::Min(8, "$($bj.commit)".Length)) }
+            } catch { }
+        }
     }
 }
 if (-not $CommitId) { $CommitId = 'unknown' }
@@ -1445,6 +1627,7 @@ $manifest = [ordered]@{
     nvidiaHeapState = $nvHeapState
     saves           = $saveHashes
     familyManifest  = $manifestHint
+    buildInfoPath   = $buildInfoPath
 }
 Write-AtomicJson $manifest (Join-Path $runDir 'manifest.json') 6
 
@@ -1472,6 +1655,10 @@ foreach ($sm in $saveMap) {
         consoleValuesHeld = $null
         elapsedSec    = 0.0
         reason        = ''
+        compileRetries = 0
+        compileRetryReason = ''
+        attempts      = 0
+        logCutFindings = @()
     }
 }
 
@@ -1505,7 +1692,10 @@ $script:DirectorReader = $null
 $script:DirectorWriter = $null
 $timelineRoot = if ($TimelineDir) { $TimelineDir } else { Join-Path $KitRoot 'timelines' }
 
-Clear-OrphanEtw
+$script:MemGuardStateDir = $runDir
+$script:CompileRetries = 0
+$script:StaleEtwStopped = New-Object System.Collections.Generic.List[string]
+foreach ($stoppedSession in @(Clear-OrphanEtw)) { $script:StaleEtwStopped.Add($stoppedSession) }
 
 Write-Host "=== FairBench-Kit Run: $runId ===" -ForegroundColor Cyan
 Write-Host "Exe: $ExePath ($exeSha)"
@@ -1517,6 +1707,11 @@ Write-Host "Profile: $Profile ($($cfg.resolution)) | Prefix: $detectedPrefix | P
 $currentPassIdx = -1
 $currentPassName = ''
 try {
+    # Memory watchdog first: fail closed if it cannot start. It runs for the
+    # whole bench and only ever stops the benched build tree (see
+    # scripts\memguard.ps1); the runner records its marker as an
+    # out-of-memory result and skips every other recovery path for that pass.
+    Start-MemGuard
     foreach ($passIdx in $Passes) {
         $sm = $saveMap | Where-Object { $_.index -eq $passIdx } | Select-Object -First 1
         if (-not $sm) { continue }
@@ -1537,10 +1732,42 @@ try {
         $passStartUtc = [DateTime]::UtcNow
         Write-Host "`n--- Starting Pass $passIdx ($passName) ---" -ForegroundColor Yellow
 
+        # Attempt loop for this pass. It normally runs exactly once; the only
+        # way round again is the bounded shader-compile retry at the end of
+        # the body (completed pass, reached the world, in-world avgFps < 5),
+        # which keeps the warmed cache. Setup/launch failures break out of
+        # this loop and are caught by the CANCELLED guard after it, exactly
+        # as they used to break the pass loop.
+        $passAttempt = 0
+        $passCompileRetryCount = 0
+        $passCompileRetryReason = ''
+        while ($true) {
+        $passAttempt++
+        $passStartUtc = [DateTime]::UtcNow
+        $passAborted = $false
+        $passResults[$passName].status = 'PENDING'
+        $passResults[$passName].exitCode = $null
+        $passResults[$passName].exitCodeHex = $null
+        $passResults[$passName].reachedWorld = $false
+        $passResults[$passName].consoleValuesHeld = $null
+        $passResults[$passName].elapsedSec = 0.0
+        $passResults[$passName].reason = ''
+        $passResults[$passName].compileRetries = $passCompileRetryCount
+        $passResults[$passName].compileRetryReason = $passCompileRetryReason
+        $passResults[$passName].attempts = $passAttempt
+        $passResults[$passName].logCutFindings = @()
+        foreach ($staleKey in @('parityWarned', 'parityMismatch', 'parityUnverified', 'directorMode', 'directorReason', 'oom')) {
+            try { $passResults[$passName].Remove($staleKey) } catch { }
+        }
+        Remove-Item -LiteralPath (Join-Path $runDir 'memguard_oom.txt') -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath (Join-Path $runDir 'memguard.pid') -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $pmCsvPath, $pmErrPath -Force -ErrorAction SilentlyContinue
+        Start-MemGuard
+
         # 1. Setup / Cache Hygiene / Save Injection / Preset Lock
         $stageDataDir = Join-Path $runDir "data_pass${passIdx}"
         try {
-            if ($passIdx -eq 0) {
+            if ($passIdx -eq 0 -and $passAttempt -eq 1) {
                 if ($SkipColdCacheWipe) {
                     Write-Host "  [Pass 0] Skipping cold cache wipe (-SkipColdCacheWipe dry-run validation only)." -ForegroundColor Yellow
                     if ($null -eq $cacheCleanReport) {
@@ -1679,6 +1906,10 @@ try {
 
         $rootPid = $activeLogPump.ProcessId
         Write-Host "  Launched PID=$rootPid ($exeStem)"
+        # Publish the benched root pid for the memory watchdog. This file is
+        # the only way the watchdog finds its victim tree: it never kills by
+        # process name alone, and the file is removed when the pass ends.
+        try { Set-Content -LiteralPath (Join-Path $runDir 'memguard.pid') -Value $rootPid -Encoding ascii } catch { }
 
         # Connect/inject FairBench Director companion (per pass process); writes mode even if fallback.
         Disconnect-Director
@@ -1711,8 +1942,12 @@ try {
             '-OutCsv', "`"$hwCsvPath`"", '-StopFile', "`"$activeStopFile`""
         ) -WindowStyle Hidden -PassThru
 
-        # Start PresentMon ETW capture on process
+        # Start PresentMon ETW capture on process. Close any FairBench ETW
+        # session an interrupted earlier run left behind first (ours only:
+        # FairBench_Pass<N>, plus --stop_existing_session below), and drop
+        # this pass's own stale output files in the run directory.
         if ($pmAvailable -and ($hasEtwRights -or -not $AllowNoEtw)) {
+            foreach ($stoppedSession in @(Clear-OrphanEtw)) { $script:StaleEtwStopped.Add($stoppedSession) }
             $pmMaxTime = $WorldTimeoutSec + $PassDurationSec + 30
             try {
                 $pmStartUtc = [DateTime]::UtcNow
@@ -1763,11 +1998,36 @@ try {
         $nextParityCheckUtc = [DateTime]::UtcNow.AddSeconds(2)
         $cityPanState = 0
         $nextFocusRetryUtc = [DateTime]::UtcNow
+        $nextMemGuardCheckUtc = [DateTime]::UtcNow.AddSeconds(5)
 
         while ($true) {
             Start-Sleep -Milliseconds 500
             $nowUtc = [DateTime]::UtcNow
             $elapsedSec = ($nowUtc - $passStartUtc).TotalSeconds
+
+            # A0. Memory watchdog stopped the benched build? Checked first,
+            # before the crash path: the watchdog writes its marker before
+            # killing, so an OOM exit is never misread as a plain crash.
+            # This is the pass result; no retry and no switch search follows.
+            $oomMarkerNow = Read-OomMarker
+            if ($oomMarkerNow) {
+                $script:OomMarkerText = $oomMarkerNow
+                $oomSingleLine = ($oomMarkerNow -replace '\r?\n', ' | ')
+                $oomWhy = "Memory watchdog stopped the benched build in $passName (out of memory): $oomSingleLine"
+                Write-Host "  OUT_OF_MEMORY: $oomWhy" -ForegroundColor Red
+                $passResults[$passName].status = 'OUT_OF_MEMORY'
+                $passResults[$passName].elapsedSec = [math]::Round($elapsedSec, 2)
+                $passResults[$passName].reason = $oomWhy
+                $passResults[$passName].reachedWorld = [bool]$worldReachedAt
+                $passResults[$passName].oom = $oomSingleLine
+                Write-AtomicJson $passResults[$passName] $passStatusPath 4
+                $overallStatus = 'CANCELLED'
+                if (-not $failureKind) { $failureKind = 'out_of_memory' }
+                $stoppedAtPass = $passName
+                $stopReason = $oomWhy
+                $passAborted = $true
+                break
+            }
 
             # A. Process crashed / exited early?
             if ($activeLogPump.HasExited) {
@@ -2007,7 +2267,38 @@ try {
                     }
                 } catch { }
             }
+
+            # E. Memory watchdog heartbeat: restart once if it died, else fail
+            # closed. A bench without its watchdog must not keep measuring.
+            if (-not $passAborted -and $nowUtc -ge $nextMemGuardCheckUtc) {
+                $nextMemGuardCheckUtc = $nowUtc.AddSeconds(5)
+                $guardDead = ($script:MemGuardProc -and $script:MemGuardProc.HasExited) -or (-not (Test-MemGuardAlive))
+                if ($guardDead) {
+                    Write-Host "  MEMGUARD_WARN: watchdog heartbeat lost during $passName; restarting it" -ForegroundColor Yellow
+                    try {
+                        Start-MemGuard
+                    } catch {
+                        $guardWhy = "Memory watchdog failed during ${passName}: $($_.Exception.Message)"
+                        Write-Host "  SETUP_FAILED: $guardWhy" -ForegroundColor Red
+                        $passResults[$passName].status = 'SETUP_FAILED'
+                        $passResults[$passName].elapsedSec = [math]::Round($elapsedSec, 2)
+                        $passResults[$passName].reason = $guardWhy
+                        $passResults[$passName].reachedWorld = [bool]$worldReachedAt
+                        Write-AtomicJson $passResults[$passName] $passStatusPath 4
+                        $overallStatus = 'CANCELLED'
+                        if (-not $failureKind) { $failureKind = 'SETUP_FAILED' }
+                        $stoppedAtPass = $passName
+                        $stopReason = $guardWhy
+                        $passAborted = $true
+                        break
+                    }
+                }
+            }
         }
+
+        # The benched build is stopped now; unpublish its pid so the watchdog
+        # has no victim tree between passes.
+        Remove-Item -LiteralPath (Join-Path $runDir 'memguard.pid') -Force -ErrorAction SilentlyContinue
 
         # Release all injected keys/buttons immediately when leaving the monitor loop
         try { [void](Release-AllHeldInput) } catch { }
@@ -2033,7 +2324,7 @@ try {
             if (-not $activeTelProc.HasExited) { Stop-Process -Id $activeTelProc.Id -Force -ErrorAction SilentlyContinue }
             $activeTelProc = $null
         }
-        Clear-OrphanEtw
+        foreach ($stoppedSession in @(Clear-OrphanEtw)) { $script:StaleEtwStopped.Add($stoppedSession) }
 
         # Compute PresentMon + HW metrics for this pass.
         # Ranking FPS only counts the in-world measurement window. When the world
@@ -2042,8 +2333,11 @@ try {
         # for the gates; raw tokens/loads stay recorded as excludedWindowRows.
         $metricsStartMs = if ($worldReachedAt) { $measureStartMs } else { 1e15 }
         try {
-            $telArgs = @('-Mode', 'Metrics', '-PresentMonCsv', $pmCsvPath, '-HwCsv', $hwCsvPath, '-OutJson', $metricsPath, '-PassName', $passName, '-MeasureStartMs', $metricsStartMs)
-            & $telScript @telArgs
+            # Named arguments, not an array splat: an array splat binds
+            # positionally, so '-Mode' landed on the Mode parameter itself
+            # and this call always threw (caught and swallowed), leaving
+            # the in-world window to the full-pass regeneration in finally.
+            & $telScript -Mode Metrics -PresentMonCsv $pmCsvPath -HwCsv $hwCsvPath -OutJson $metricsPath -PassName $passName -MeasureStartMs $metricsStartMs
         } catch { }
 
         # Parity gate: a pass only counts as COMPLETED when consoleValuesHeld=true; otherwise cancel run.
@@ -2053,6 +2347,9 @@ try {
                 $pLogTxt = if (Test-Path -LiteralPath $passLogPath) { [IO.File]::ReadAllText($passLogPath) } else { '' }
                 $finalPassParity = Test-ConsoleParity $pLogTxt
             } catch { $finalPassParity = $null }
+            if ($finalPassParity) {
+                $passResults[$passName].logCutFindings = @($finalPassParity.findings | Where-Object { $_.kind -eq 'shortcut_or_override' })
+            }
             if ($finalPassParity -and $finalPassParity.held) {
                 $passResults[$passName].status = 'COMPLETED'
                 $passResults[$passName].consoleValuesHeld = $true
@@ -2079,6 +2376,33 @@ try {
             }
         }
 
+        # Shader-compile retry: a completed pass that reached the world but
+        # averaged under 5 fps in world is still making its first shaders.
+        # Run the same pass again with the cache kept (the cold wipe only
+        # fires on attempt 1), bounded by the shared run budget of 3.
+        # Crashed, hung, aborted and out-of-memory passes never retry here.
+        if ($passCompletedMeasurement -and -not $passAborted) {
+            $avgFpsRetry = $null
+            if (Test-Path -LiteralPath $metricsPath) {
+                try {
+                    $metricsRetry = Get-Content -LiteralPath $metricsPath -Raw | ConvertFrom-Json
+                    $avgFpsRetry = $metricsRetry.presentmon.avgFps
+                } catch { }
+            }
+            $retryReason = Get-BlackPassRetryReason -CompletedMeasurement $passCompletedMeasurement -Aborted $passAborted -ReachedWorld ([bool]$passResults[$passName].reachedWorld) -AvgFps $avgFpsRetry -CompileRetries $script:CompileRetries
+            if ($retryReason) {
+                $script:CompileRetries++
+                $passCompileRetryCount++
+                $passCompileRetryReason = "$retryReason (retry $passCompileRetryCount for this pass, run budget $script:CompileRetries of 3; cache kept, no switch blamed)"
+                $passResults[$passName].compileRetries = $passCompileRetryCount
+                $passResults[$passName].compileRetryReason = $passCompileRetryReason
+                Write-Host "  COMPILE_RETRY: $passName $passCompileRetryReason" -ForegroundColor Yellow
+                continue
+            }
+        }
+        break
+        } # end pass attempt loop
+
         if ($passAborted) {
             # Fail-fast: mark remaining scheduled passes as SKIPPED and exit loop immediately
             foreach ($remIdx in $Passes) {
@@ -2091,6 +2415,7 @@ try {
             }
             break
         }
+        if ($overallStatus -eq 'CANCELLED') { break }
     }
 } catch {
     $errMsg = "Orchestrator/setup error: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"
@@ -2142,6 +2467,12 @@ finally {
     }
 
     # 1. Stop any lingering processes and release all StreamWriter handles
+    # Capture any watchdog marker first, then stop the watchdog itself (only
+    # the process this runner started). Its heartbeat/quit/pid transient
+    # files are removed by Stop-MemGuard; memguard.log and the OOM marker
+    # stay in the run directory as evidence.
+    try { $markerAtEnd = Read-OomMarker; if ($markerAtEnd) { $script:OomMarkerText = $markerAtEnd } } catch { }
+    try { Stop-MemGuard } catch { }
     try { if ($activeStopFile) { New-Item -ItemType File -Force -Path $activeStopFile | Out-Null } } catch { }
     if ($activeLogPump) {
         $activeLogPump.KillTree()
@@ -2159,7 +2490,9 @@ finally {
         [void]$activeTelProc.WaitForExit(4000)
         if (-not $activeTelProc.HasExited) { Stop-Process -Id $activeTelProc.Id -Force -ErrorAction SilentlyContinue }
     }
-    Clear-OrphanEtw
+    if ($script:StaleEtwStopped) {
+        foreach ($stoppedSession in @(Clear-OrphanEtw)) { $script:StaleEtwStopped.Add($stoppedSession) }
+    }
 
     # Ensure metrics exist for any pass that had files created
     $telScript = Join-Path $KitRoot 'collect_telemetry.ps1'
@@ -2201,6 +2534,21 @@ finally {
     $fairObj['playScriptAllowlist'] = @($playAllowlist)
     $fairObj['cacheClean'] = $cacheCleanReport
     $fairObj['findings'] = @($findingsList.ToArray())
+    $fairObj['appliedEnvVars'] = $appliedEnvVars
+    $fairObj['memoryWatchdog'] = [ordered]@{
+        enabled       = $true
+        thresholdsFile = 'fair\memory.json'
+        script        = 'scripts\memguard.ps1'
+        markerFile    = 'memguard_oom.txt'
+        logFile       = 'memguard.log'
+        tripped       = [bool]($failureKind -eq 'out_of_memory')
+        report        = $script:OomMarkerText
+    }
+    $fairObj['compileRetries'] = [int]$script:CompileRetries
+    $fairObj['staleEtwCleanup'] = [ordered]@{
+        scope           = 'FairBench_Pass<N> ETW sessions and this run directory only'
+        stoppedSessions = @(if ($script:StaleEtwStopped) { @($script:StaleEtwStopped | Select-Object -Unique) })
+    }
     $fairObj['mode'] = $script:DirectorMode
     $fairObj['director'] = [ordered]@{
         dll = $script:DirectorDllPath
@@ -2228,6 +2576,22 @@ finally {
         cleanupInFinally = $true
     }
     Write-AtomicJson $fairObj (Join-Path $runDir 'fair.json') 6
+
+    # Out-of-memory result record. Written whenever the watchdog tripped and
+    # the loop classified the run out_of_memory; the delivery decision below
+    # sends it out as a normal result ZIP.
+    if ($failureKind -eq 'out_of_memory') {
+        $oomWatchdogText = ''
+        if ($script:OomMarkerText) { $oomWatchdogText = ($script:OomMarkerText -replace '\r?\n', ' | ') }
+        $oomObj = [ordered]@{
+            console     = $Profile
+            watchdog    = $oomWatchdogText
+            failureKind = 'out_of_memory'
+            stoppedAtPass = $stoppedAtPass
+            reason      = $stopReason
+        }
+        Write-AtomicJson $oomObj (Join-Path $runDir 'OUT-OF-MEMORY.json') 5
+    }
 
     $inputInjectorObj = [ordered]@{
         pass = 'pass3_city'
@@ -2273,8 +2637,11 @@ finally {
     # Owner ruling 2026-12-19: a crash is a result. A CRASHED run (one of the
     # reasons a pass aborts) still becomes a normal result ZIP through the same
     # atomic delivery path (out, zips, temp latest, optional StudioZipDir, .ready).
+    # An out-of-memory run (memory watchdog stopped the build) is delivered the
+    # same way: OUT-OF-MEMORY.json is its result, with no probe or retry after it.
     $isCrashResult = ($failureKind -eq 'CRASHED')
-    $deliverResultZip = ($isPublishable -or $isCrashResult)
+    $isOomResult = ($failureKind -eq 'out_of_memory')
+    $deliverResultZip = ($isPublishable -or $isCrashResult -or $isOomResult)
 
     # 2. Windows Event Log TDR & Crash Forensics
     $querySince = $runStartedUtc.AddSeconds(-10).ToLocalTime()
@@ -2299,6 +2666,8 @@ finally {
         generatedUtc       = ([DateTime]::UtcNow.ToString('o'))
         overallStatus      = $overallStatus
         failureKind        = $failureKind
+        outOfMemory        = [bool]$isOomResult
+        compileRetries     = [int]$script:CompileRetries
         cancelled          = ($overallStatus -eq 'CANCELLED')
         stoppedAtPass      = $stoppedAtPass
         stopReason         = $stopReason
@@ -2323,6 +2692,8 @@ finally {
         finishedUtc    = ([DateTime]::UtcNow.ToString('o'))
         overallStatus  = $overallStatus
         failureKind    = $failureKind
+        outOfMemory    = [bool]$isOomResult
+        compileRetries = [int]$script:CompileRetries
         cancelled      = ($overallStatus -eq 'CANCELLED')
         stoppedAtPass  = $stoppedAtPass
         stopReason     = $stopReason
@@ -2406,7 +2777,7 @@ finally {
             $compat = [ordered]@{
                 tag             = $outJsonName.Replace('.json', '')
                 reached_world   = [bool]$st.reachedWorld
-                crashed         = ($st.status -in @('CRASHED', 'HUNG_TIMEOUT', 'SETUP_FAILED', 'PARITY_FAILED'))
+                crashed         = ($st.status -in @('CRASHED', 'HUNG_TIMEOUT', 'SETUP_FAILED', 'PARITY_FAILED', 'OUT_OF_MEMORY'))
                 exit_code       = $(if ($null -ne $st.exitCode) { $st.exitCode } else { 0 })
                 avg_fps         = $mj.presentmon.avgFps
                 frametime_avg_fps = $mj.presentmon.avgFps
@@ -2445,12 +2816,15 @@ finally {
     $manifest['directorTimelineSha256'] = $script:DirectorTimelineSha
     $manifest['directorTimelines'] = $script:DirectorTimelineByPass
     $manifest['resultsScreen'] = [ordered]@{ json = 'results_screen.json'; png = 'results_screen.png' }
+    $manifest['appliedEnvVars'] = $appliedEnvVars
+    $manifest['compileRetries'] = [int]$script:CompileRetries
     Write-AtomicJson $manifest (Join-Path $runDir 'manifest.json') 6
     try { Write-ResultsScreenArtifacts } catch { Write-Host "WARNING: results_screen generation failed: $($_.Exception.Message)" -ForegroundColor Yellow }
 
     # 6. Delivery decision:
     #    COMPLETED (all 4 passes clean + consoleValuesHeld=true) -> atomic zip.tmp -> zip in out/ + mirrors + .ready.
     #    CRASHED run (owner ruling 2026-12-19: a crash is a result) -> the same normal result ZIP delivery.
+    #    OUT_OF_MEMORY run (watchdog stopped the build) -> the same normal result ZIP delivery.
     #    Other CANCELLED / broken runs -> archive logs & forensics to failed_runs\<run_id>\, NO zip/.ready in Luna watch dirs.
     if ($deliverResultZip) {
         New-Item -ItemType Directory -Force -Path $outDir, $zipsDir, $tempLatestDir | Out-Null
@@ -2467,6 +2841,9 @@ finally {
         foreach ($lf in Get-ChildItem -LiteralPath $runLogsDir -File -ErrorAction SilentlyContinue) {
             Copy-Item -LiteralPath $lf.FullName -Destination (Join-Path $stageZipDir "logs\$($lf.Name)") -Force
         }
+        # The source build-info manifest rides in every result zip, including
+        # re-runs under a name such as vodka-ss-2 (resolved to the base build).
+        [void](Copy-BuildInfoToStage $stageZipDir $buildInfoPath $buildInfoHint)
 
         $tmpZip = Join-Path $outDir "$runId.zip.tmp"
         $finalOutZip = Join-Path $outDir $zipFileName
@@ -2505,6 +2882,7 @@ finally {
                 overallStatus = $overallStatus
                 failureKind   = $failureKind
                 crashedResult = [bool]$isCrashResult
+                outOfMemoryResult = [bool]$isOomResult
                 readyUtc      = ([DateTime]::UtcNow.ToString('o'))
             }
             Write-AtomicJson $readyObj (Join-Path $outDir "$runId.ready") 4
@@ -2512,6 +2890,9 @@ finally {
             Write-Host "Archive ready ($zipLen bytes, SHA256 $zipSha)" -ForegroundColor Green
             if ($isCrashResult -and -not $isPublishable) {
                 Write-Host "Crash result delivered as a normal result ZIP (failureKind=CRASHED, stoppedAtPass=$stoppedAtPass)." -ForegroundColor Yellow
+            }
+            if ($isOomResult -and -not $isPublishable) {
+                Write-Host "Out-of-memory result delivered as a normal result ZIP (failureKind=out_of_memory, stoppedAtPass=$stoppedAtPass)." -ForegroundColor Yellow
             }
             Write-Output "FAIRBENCH_ZIP=$finalOutZip"
         }
@@ -2528,6 +2909,7 @@ finally {
         foreach ($lf in Get-ChildItem -LiteralPath $runLogsDir -File -ErrorAction SilentlyContinue) {
             Copy-Item -LiteralPath $lf.FullName -Destination (Join-Path $failedRunDir "logs\$($lf.Name)") -Force
         }
+        [void](Copy-BuildInfoToStage $failedRunDir $buildInfoPath $buildInfoHint)
         $cancelObj = [ordered]@{
             runId         = $runId
             overallStatus = 'CANCELLED'

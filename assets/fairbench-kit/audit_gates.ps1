@@ -140,6 +140,13 @@ foreach ($pat in $g1SkipWarnPatterns) {
     $hits = [regex]::Matches($combinedLog, "(?im)^.*$pat.*$")
     foreach ($h in $hits) { $g1SkipWarnings += $h.Value.Trim() }
 }
+# 19 Dec log cuts (fair\cuts.json): counted here as recorded evidence only.
+# They land in fair.json as shortcut_or_override findings and do not by
+# themselves change G1 PASS/FAIL; the counter and skip-warning rules above
+# stand, and dropped-per-frame counts stay tolerated evidence under the
+# non-strict drop policy below.
+$g1DrawsSkippedMadeCount = @([regex]::Matches($combinedLog, '(?i)draws skipped while their pipeline is made')).Count
+$g1ScreenEffectsLeftOutCount = @([regex]::Matches($combinedLog, '(?i)vignette left out|screen effects left out.*=false')).Count
 
 $g1NotReadyAll     = Get-IntMatches $combinedLog 'not_ready_skips[=:\s]+(\d+)'
 $g1DrawsNotRunAll  = New-Object System.Collections.Generic.List[long]
@@ -184,6 +191,7 @@ $g1 = [ordered]@{
     coldPass0Window       = $p0ColdWindowObserved
     coldPass0BeingMadeMax = $beingMadeMaxP0
     dropPolicy            = 'non-strict (drops tolerated per owner ruling 2026-12-19)'
+    logCutPolicy          = '19 Dec cuts are recorded in fair.json findings; they do not by themselves change G1 PASS/FAIL'
     counts                = [ordered]@{
         not_ready_skips              = $maxNotReady
         since_start_max              = $maxSinceStart
@@ -191,6 +199,8 @@ $g1 = [ordered]@{
         dropped_per_frame_max        = $maxDropFrame
         dropped                      = $maxDropped
         skip_warnings                = $g1SkipWarnings.Count
+        draws_skipped_while_pipeline_made = $g1DrawsSkippedMadeCount
+        screen_effects_left_out_lines = $g1ScreenEffectsLeftOutCount
         counter_lines_pass0          = $g1CounterHits
     }
     warningsSample        = @($g1SkipWarnings | Select-Object -First 5)
@@ -580,7 +590,11 @@ function Format-ParityFindings($fair) {
             if ($f.PSObject.Properties['missing']) {
                 foreach ($pr in @(Get-DictPairs $f.missing)) { $parts += ("missing {0} ({1})" -f $pr.Name, $pr.Value) }
             }
-            if ($f.kind -eq 'shortcut_or_override') { $parts += ("override {0} ({1})" -f $f.what, $f.match) }
+            if ($f.kind -eq 'shortcut_or_override') {
+                $overrideText = "override {0} ({1})" -f $f.what, $f.match
+                if ($f.PSObject.Properties['averagePerFrame']) { $overrideText += (" (average_per_frame={0}, readings={1})" -f $f.averagePerFrame, $f.readings) }
+                $parts += $overrideText
+            }
         }
     }
     if ($fair -and $fair.downscaleDetected) { $parts += 'downscaleDetected=true' }
