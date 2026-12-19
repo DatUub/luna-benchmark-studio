@@ -533,18 +533,71 @@ $overall = if ($statuses -contains 'FAIL') { 'REJECT' }
            elseif ($statuses -contains 'HOLD') { 'HOLD' }
            else { 'PASS' }
 
+function Get-DictPairs($obj) {
+    $pairs = @()
+    if ($null -eq $obj) { return $pairs }
+    if ($obj -is [System.Collections.IDictionary]) {
+        foreach ($k in $obj.Keys) { $pairs += [pscustomobject]@{ Name = [string]$k; Value = $obj[$k] } }
+    } else {
+        foreach ($pr in $obj.PSObject.Properties) { $pairs += [pscustomobject]@{ Name = $pr.Name; Value = $pr.Value } }
+    }
+    return $pairs
+}
+
+function Format-ParityFindings($fair) {
+    $parts = @()
+    if ($fair -and $fair.findings) {
+        foreach ($f in @($fair.findings)) {
+            if (-not $f) { continue }
+            if ($f.PSObject.Properties['wrong']) {
+                foreach ($pr in @(Get-DictPairs $f.wrong)) { $parts += ("wrong {0} ({1})" -f $pr.Name, $pr.Value) }
+            }
+            if ($f.PSObject.Properties['missing']) {
+                foreach ($pr in @(Get-DictPairs $f.missing)) { $parts += ("missing {0} ({1})" -f $pr.Name, $pr.Value) }
+            }
+            if ($f.kind -eq 'shortcut_or_override') { $parts += ("override {0} ({1})" -f $f.what, $f.match) }
+        }
+    }
+    if ($fair -and $fair.downscaleDetected) { $parts += 'downscaleDetected=true' }
+    if ($fair -and $fair.shaderReplacementDetected) { $parts += 'shaderReplacementDetected=true' }
+    return ($parts -join '; ')
+}
+
+# Schema v1 (additive): per-gate manualReviewRequired mirrors the legacy
+# HOLD-on-static-audit-gates rule; parity is always emitted.
+$gates = [ordered]@{
+    G1    = $g1
+    G2    = $g2
+    G3    = $g3
+    G4    = $g4
+    Item5 = $item5
+}
+foreach ($gk in @('G1', 'G2', 'G3', 'G4', 'Item5')) {
+    $gst = [string]$gates[$gk].status
+    $gates[$gk]['manualReviewRequired'] = ($gst -eq 'HOLD' -and $gk -in @('G2', 'G4', 'Item5'))
+}
+$parity = [ordered]@{ status = 'HOLD'; detail = 'console parity not recorded (fair.json missing or has no consoleValuesHeld)' }
+if ($fairJson -and $null -ne $fairJson.PSObject.Properties['consoleValuesHeld']) {
+    if ([bool]$fairJson.consoleValuesHeld) {
+        $parity = [ordered]@{ status = 'PASS'; detail = 'console values held' }
+    } elseif (($fairJson.PSObject.Properties['parityUnverified'] -and [bool]$fairJson.parityUnverified) -or ([string]$fairJson.parityStatus -eq 'HOLD')) {
+        $parity = [ordered]@{ status = 'HOLD'; detail = 'no_readback; console parity unverified from runtime' }
+    } else {
+        $parityDetailText = Format-ParityFindings $fairJson
+        if (-not $parityDetailText) { $parityDetailText = 'consoleValuesHeld=false' }
+        $parity = [ordered]@{ status = 'FAIL'; detail = "console parity mismatch; $parityDetailText" }
+    }
+}
+
 $receipt = [ordered]@{
+    schema        = 'activity/gate-receipt'
+    schemaVersion = 1
     generatedUtc  = ([DateTime]::UtcNow.ToString('o'))
     runDir        = $RunDir
     overall       = $overall
     runStatus     = if ($summaryJson) { $summaryJson.overallStatus } else { 'UNKNOWN' }
-    gates         = [ordered]@{
-        G1    = $g1
-        G2    = $g2
-        G3    = $g3
-        G4    = $g4
-        Item5 = $item5
-    }
+    gates         = $gates
+    parity        = $parity
 }
 
 $outParent = Split-Path -Parent $OutPath

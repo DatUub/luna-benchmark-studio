@@ -1056,18 +1056,42 @@ function Enable-PassSettingsStorageWrite([string]$stageDataDir) {
     }
 }
 
+function Get-KeyValuePairs($obj) {
+    $pairs = @()
+    if ($null -eq $obj) { return $pairs }
+    if ($obj -is [System.Collections.IDictionary]) {
+        foreach ($k in $obj.Keys) { $pairs += [pscustomobject]@{ Name = [string]$k; Value = $obj[$k] } }
+    } else {
+        foreach ($pr in $obj.PSObject.Properties) { $pairs += [pscustomobject]@{ Name = $pr.Name; Value = $pr.Value } }
+    }
+    return $pairs
+}
+
 function Format-ParityMismatch($parity) {
     $parts = @()
     if ($parity) {
-        if ($parity.wrong) {
-            foreach ($pr in $parity.wrong.PSObject.Properties) { $parts += ("wrong {0} ({1})" -f $pr.Name, $pr.Value) }
+        if ($parity.PSObject.Properties['wrong']) {
+            foreach ($pr in @(Get-KeyValuePairs $parity.wrong)) {
+                $text = "wrong {0} ({1})" -f $pr.Name, $pr.Value
+                if ($parts -notcontains $text) { $parts += $text }
+            }
         }
         foreach ($f in @($parity.findings)) {
-            if ($f -and $f.missing) {
-                foreach ($pr in $f.missing.PSObject.Properties) { $parts += ("missing {0} ({1})" -f $pr.Name, $pr.Value) }
+            if ($f -and $f.PSObject.Properties['wrong']) {
+                foreach ($pr in @(Get-KeyValuePairs $f.wrong)) {
+                    $text = "wrong {0} ({1})" -f $pr.Name, $pr.Value
+                    if ($parts -notcontains $text) { $parts += $text }
+                }
+            }
+            if ($f -and $f.PSObject.Properties['missing']) {
+                foreach ($pr in @(Get-KeyValuePairs $f.missing)) {
+                    $text = "missing {0} ({1})" -f $pr.Name, $pr.Value
+                    if ($parts -notcontains $text) { $parts += $text }
+                }
             }
             if ($f -and $f.kind -eq 'shortcut_or_override') {
-                $parts += ("override {0} ({1})" -f $f.what, $f.match)
+                $text = "override {0} ({1})" -f $f.what, $f.match
+                if ($parts -notcontains $text) { $parts += $text }
             }
         }
         if ($parity.downscaleDetected) { $parts += 'downscaleDetected=true' }
@@ -2198,12 +2222,14 @@ finally {
     if (Test-Path -LiteralPath $gateReceiptPath) {
         try {
             $gr = Get-Content -LiteralPath $gateReceiptPath -Raw | ConvertFrom-Json
-            if (-not $held) {
-                $parityDetail = if ($parityUnverifiedOnly) { 'no_readback; console parity unverified from runtime' } else { "console parity mismatch; $(Format-ParityMismatch $parityFinal)" }
-                $parityStatus = if ($parityUnverifiedOnly) { 'HOLD' } else { 'FAIL' }
-                $gr | Add-Member -NotePropertyName parity -NotePropertyValue ([ordered]@{ status = $parityStatus; detail = $parityDetail }) -Force
-                if ($gr.overall -eq 'PASS') { $gr.overall = 'HOLD' }
-            }
+            # Schema v1 additive: always emit parity (PASS/HOLD/FAIL) and keep
+            # the schema markers present even for receipts written by an older parser.
+            $parityStatus = if ($held) { 'PASS' } elseif ($parityUnverifiedOnly) { 'HOLD' } else { 'FAIL' }
+            $parityDetail = if ($held) { 'console values held' } elseif ($parityUnverifiedOnly) { 'no_readback; console parity unverified from runtime' } else { "console parity mismatch; $(Format-ParityMismatch $parityFinal)" }
+            $gr | Add-Member -NotePropertyName schema -NotePropertyValue 'activity/gate-receipt' -Force
+            $gr | Add-Member -NotePropertyName schemaVersion -NotePropertyValue 1 -Force
+            $gr | Add-Member -NotePropertyName parity -NotePropertyValue ([ordered]@{ status = $parityStatus; detail = $parityDetail }) -Force
+            if (-not $held -and $gr.overall -eq 'PASS') { $gr.overall = 'HOLD' }
             $gr | ConvertTo-Json -Depth 7 | Set-Content -LiteralPath $gateReceiptPath -Encoding utf8
             $gateOverall = [string]$gr.overall
             if ($gr.gates) {
